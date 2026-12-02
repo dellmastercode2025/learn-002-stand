@@ -38,6 +38,7 @@ $script:Defaults = @{
     'НазыватьВсеФайлыПоСодержимому'      = 'да'
     'НаРазборПоГодамИТемам'              = 'да'
     'ПересматриватьТемыНаРазбор'         = 'да'
+    'ПовторнаяПроверкаНаРазбор'          = 'да'
     'ПапкаДляАрхивов'                    = 'ZIP-архивы'
     'ПапкиСПочтойНеРазбирать'            = 'да'
     'НазыватьПапкиСПочтойПоСодержимому'  = 'да'
@@ -282,7 +283,7 @@ function Initialize-Config([string]$path) {
                      'МаксДлинаПути', 'МаксДлинаНазвания', 'МаксДлинаПапкиВНД')) { [void](Get-OptInt $n) }
     $thr = Get-OptNum 'ПорогУверенности'
     if ($thr -lt 0 -or $thr -gt 1) { throw 'Файл настроек: «ПорогУверенности» должен быть от 0 до 1.' }
-    foreach ($n in @('ПересчитыватьХешВсегда', 'СоздаватьВсюСтруктуру', 'РазбиратьНовыеФайлыВнутриСтруктуры', 'ОткрыватьПланПослеФормирования', 'НазыватьВсеФайлыПоСодержимому', 'НаРазборПоГодамИТемам', 'ПересматриватьТемыНаРазбор', 'ПапкиСПочтойНеРазбирать', 'НазыватьПапкиСПочтойПоСодержимому')) { [void](Get-OptBool $n) }
+    foreach ($n in @('ПересчитыватьХешВсегда', 'СоздаватьВсюСтруктуру', 'РазбиратьНовыеФайлыВнутриСтруктуры', 'ОткрыватьПланПослеФормирования', 'НазыватьВсеФайлыПоСодержимому', 'НаРазборПоГодамИТемам', 'ПересматриватьТемыНаРазбор', 'ПапкиСПочтойНеРазбирать', 'НазыватьПапкиСПочтойПоСодержимому', 'ПовторнаяПроверкаНаРазбор')) { [void](Get-OptBool $n) }
     $mode = (Get-Opt 'РежимPDF').ToLowerInvariant()
     if ($mode -ne 'первая страница' -and $mode -ne 'целиком') { throw 'Файл настроек: «РежимPDF» должен быть «первая страница» или «целиком».' }
     $scan = (Get-Opt 'ЕслиСканНеПроверен').ToLowerInvariant()
@@ -297,6 +298,10 @@ function Get-FolderTemplate([string]$path) {
     foreach ($t in $script:Cfg.Folders) {
         if ([string]::Equals($t.Path, $p, [StringComparison]::OrdinalIgnoreCase)) { return $t }
     }
+    # Папки, созданные по решению моделей при повторной проверке
+    foreach ($t in (Get-ExtraFolders)) {
+        if ([string]::Equals($t.Path, $p, [StringComparison]::OrdinalIgnoreCase)) { return $t }
+    }
     return $null
 }
 
@@ -308,6 +313,7 @@ function Get-AllTemplates {
     [void]$all.Add(@{ Path = $script:Cfg.ProtectedFolder; Segs = @($script:Cfg.ProtectedFolder); Desc = '' })
     if ($script:Cfg.ArchiveFolder) { [void]$all.Add(@{ Path = $script:Cfg.ArchiveFolder; Segs = @($script:Cfg.ArchiveFolder); Desc = '' }) }
     [void]$all.Add($script:Cfg.GroupTemplate)
+    foreach ($t in (Get-ExtraFolders)) { [void]$all.Add($t) }
     return ,($all.ToArray())
 }
 
