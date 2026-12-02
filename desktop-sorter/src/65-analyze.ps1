@@ -177,6 +177,12 @@ function Get-LocalDecision($rec, [bool]$useApi) {
         Set-RecordResult $rec $an 'new' $c.Note
         return @{ Send = $false }
     }
+    # Документ ВНД, узнаваемый по правилам (код стандарта, код формы, папка со стандартами), в модель не отправляется
+    $vnd = Get-VndLocalAnalysis $rec
+    if ($vnd) {
+        Set-RecordResult $rec $vnd 'new' ''
+        return @{ Send = $false }
+    }
     if ($c.State -eq 'unverified' -and (Get-Opt 'ЕслиСканНеПроверен').ToLowerInvariant() -eq 'не отправлять') {
         $note = 'скан не проверен на пометку ДСП и в Claude не отправлялся'
         if ($c.Note) { $note += ' (' + $c.Note + ')' }
@@ -209,6 +215,7 @@ function Show-AnalysisStatus([int]$done, [int]$total, [int]$inflight, $started) 
 function Invoke-Analysis {
     # Возвращает $true, если анализ пройден до конца, $false - если остановлен
     Initialize-DynamicLists
+    Initialize-VndRules
     $plan = Get-AnalysisQueue
     $queue = $plan.Queue
     $fp = $script:Api.Fingerprint

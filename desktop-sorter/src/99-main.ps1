@@ -68,6 +68,7 @@ function Invoke-PlanStage {
     $ok = [bool](@(Invoke-Analysis)[-1])
     Save-Db
     if (-not $ok) { return $false }
+    Invoke-VndRules
     Invoke-SecondPass
     Invoke-TopicReview
     Invoke-MailFolderNaming
