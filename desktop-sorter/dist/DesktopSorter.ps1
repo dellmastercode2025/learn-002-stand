@@ -567,7 +567,7 @@ $script:Defaults = @{
     'НаРазборПоГодамИТемам'              = 'да'
     'ПересматриватьТемыНаРазбор'         = 'да'
     'ПовторнаяПроверкаНаРазбор'          = 'да'
-    'ПовторнуюПроверкуДелает'            = 'claude'
+    'ПовторнуюПроверкуДелает'            = 'другая модель'
     'ВНДПоПравилам'                      = 'да'
     'ПапкиСВНД'                          = 'СТП_КМТФ, НМД КМТФ'
     'ЧитатьФайлыСДлиннымПутём'           = 'да'
@@ -719,7 +719,7 @@ function Initialize-Config([string]$path) {
     $script:Cfg.SecondFolders = $second.ToArray()
     $script:LongPathsOff = -not (Get-OptBool 'ЧитатьФайлыСДлиннымПутём')
     $who = (Get-Opt 'ПовторнуюПроверкуДелает').Trim().ToLowerInvariant()
-    if ($who -ne 'claude' -and $who -ne 'gemini и claude') { throw 'Файл настроек: «ПовторнуюПроверкуДелает» должно быть «claude» или «gemini и claude».' }
+    if (@('claude', 'gemini', 'другая модель', 'gemini и claude') -notcontains $who) { throw 'Файл настроек: «ПовторнуюПроверкуДелает» должно быть «другая модель», «claude», «gemini» или «gemini и claude».' }
 
     # Особые папки
     $script:Cfg.ReviewFolder    = ConvertTo-SafeName (Get-Opt 'ПапкаНаРазбор')
@@ -4740,10 +4740,12 @@ function Invoke-MailFolderNaming {
 # =====================================================================
 #  Повторная проверка файлов, которые после первого анализа идут в «На разбор».
 #  1. Файл читается подробнее (больше текста, крупнее снимок страницы).
-#  2. Первое мнение даёт Gemini, второе - Claude, который видит мнение Gemini.
-#  3. Если мнения разошлись, Gemini видит доводы Claude и решает, согласен ли он.
-#  Файл уходит из «На разбор» только когда обе модели сошлись на одной папке.
-#  Если подходящей папки нет и обе модели согласны, создаётся новая папка.
+#  2. Обычный режим «другая модель»: файл перепроверяет не та модель, что отправила его на разбор
+#     (файлы от Claude смотрит Gemini, файлы от Gemini смотрит Claude). Файл уходит из «На разбор»,
+#     если проверяющая модель уверена не ниже порога.
+#  3. Режим «gemini и claude»: первое мнение даёт Gemini, второе - Claude, который видит мнение Gemini;
+#     при споре Gemini отвечает ещё раз. Файл уходит из «На разбор», только когда обе сошлись.
+#  Если подходящей папки нет, создаётся новая папка.
 #  Документы ДСП и непроверенные сканы повторно не отправляются.
 # =====================================================================
 
@@ -4827,6 +4829,7 @@ function Complete-SecondRequest([string]$provider, $net, $choices) {
         } catch { break }
     }
     if ($r.Status -ne 200) {
+        $net.HttpFail = $true
         $why = $r.Message; if (-not $r.Network) { $why = Get-ApiErrorText $r.Status $r.Body }
         $script:SecondErr[$provider] = [int]$script:SecondErr[$provider] + 1
         $script:SecondLast = "$(Get-ProviderName): $why"
@@ -4864,31 +4867,52 @@ function Invoke-SecondPass {
     if (-not (Get-OptBool 'ПовторнаяПроверкаНаРазбор')) { return }
     $script:NewFolderMark = 'НОВАЯ ПАПКА'
     $fp2 = 'v1'
+    $mode = (Get-Opt 'ПовторнуюПроверкуДелает').Trim().ToLowerInvariant()
     $list = New-Object System.Collections.ArrayList
     foreach ($id in @($script:Db.Records.Keys | Sort-Object { $script:Db.Records[$_].rel })) {
         $rec = $script:Db.Records[$id]
         if (-not (Test-GoesToReview $rec)) { continue }
         if (-not (Test-AiMethod (Get-Str $rec.an 'method'))) { continue }      # не читалось моделью: ДСП, скан без проверки, сбой
-        if ((Get-Str $rec.an 'second') -eq $fp2) { continue }
+        if ((Get-Str $rec.an 'second') -eq $fp2) {
+            # Режим «другая модель»: файл, который отправил на разбор Claude и при прошлой повторной проверке
+            # смотрел тоже только Claude, один раз показывается Gemini
+            if ($mode -ne 'другая модель' -or (Get-Str $rec.an 'method') -notlike 'Claude*' -or (Get-Str $rec.an 'secondBy') -or (Get-Str $rec.an 'note') -like '*модели не сошлись*') { continue }
+            $rec.an.secondTries = 0
+        }
         [void]$list.Add($rec)
     }
     if ($list.Count -eq 0) { return }
     if (-not $script:Api.Key) { $script:Api.Key = Read-ApiKey }
     # Если новых файлов для первой проверки не было, ключ Gemini в этом запуске ещё не читался
     if (-not $script:Api.BackupKey) { $script:Api.BackupKey = (Read-BackupKey).Key }
-    $solo = ((Get-Opt 'ПовторнуюПроверкуДелает').Trim().ToLowerInvariant() -eq 'claude')
+    $solo = ($mode -ne 'gemini и claude')
     $thr = Get-OptNum 'ПорогУверенности'
     $haveC = [bool]$script:Api.Key -and -not $script:Api.Down.ContainsKey('claude')
     $haveG = [bool]$script:Api.BackupKey -and -not $script:Api.Down.ContainsKey('gemini')
-    if (-not $haveC) { Say '  Повторная проверка «На разбор» пропущена: Claude недоступен.'; return }
-    if (-not $solo -and -not $haveG) {
-        Say '  Повторная проверка «На разбор» пропущена: в настройках выбраны обе модели, а Gemini недоступен.'
+    if (-not $solo -and (-not $haveC -or -not $haveG)) {
+        Say '  Повторная проверка «На разбор» пропущена: в настройках выбраны обе модели, а одна из них недоступна.'
         return
+    }
+    # Кто перепроверяет каждый файл. В режиме «другая модель» это не та модель, что отправила файл на разбор.
+    $whoOf = @{}; $cnt = @{ claude = 0; gemini = 0 }; $noOne = 0
+    if ($solo) {
+        $keep = New-Object System.Collections.ArrayList
+        foreach ($rec in $list) {
+            $w = $mode
+            if ($mode -eq 'другая модель') { $w = 'claude'; if ((Get-Str $rec.an 'method') -like 'Claude*') { $w = 'gemini' } }
+            if (($w -eq 'claude' -and -not $haveC) -or ($w -eq 'gemini' -and -not $haveG)) { $noOne++; continue }
+            $whoOf[$rec.id] = $w; $cnt[$w]++
+            [void]$keep.Add($rec)
+        }
+        $list = $keep
+        if ($noOne -gt 0) { Warn ("Проверяющая модель недоступна (нет ключа или сервис не отвечает), поэтому {0} файлов пока остаются в «{1}». Они проверятся при следующем запуске." -f $noOne, $script:Cfg.ReviewFolder) }
+        if ($list.Count -eq 0) { return }
     }
     Say ''
     Say ("Шаг 3а. Повторная проверка файлов, которые идут в «{0}»: {1}. Остальные файлы не затрагиваются." -f $script:Cfg.ReviewFolder, $list.Count)
     if ($solo) {
-        Say '  Каждый файл читается подробнее, решение принимает Claude.'
+        if ($mode -eq 'другая модель') { Say ("  Файлы, которые отправил на разбор Claude ({0}), перепроверяет Gemini; файлы от Gemini ({1}) перепроверяет Claude." -f $cnt.gemini, $cnt.claude) }
+        else { Say ("  Каждый файл читается подробнее, решение принимает {0}." -f $(if ($mode -eq 'gemini') { 'Gemini' } else { 'Claude' })) }
         Say ("  Это один запрос на файл, всего не больше {0}." -f $list.Count)
     } else {
         Say '  Каждый файл читается подробнее. Сначала мнение даёт Gemini, затем Claude, при споре Gemini отвечает ещё раз.'
@@ -4958,6 +4982,8 @@ reason - одним-двумя предложениями, почему выбр
     foreach ($k in @('ЗнаковТекста', 'СтрокExcel', 'ДлиннаяСторонаКартинки')) { $saved[$k] = $script:Cfg.General[$k] }
     $script:SecondErr = @{ claude = 0; gemini = 0 }; $script:SecondLast = ''
     $moved = 0; $created = 0; $kept = 0; $n = 0
+    $dead = @{}
+    $done = @{}          # файлы, по которым в этом запуске получено решение (или которые проверять нельзя)
     # Запросы идут пачками: в повторной проверке пачка вчетверо больше обычной, чтобы она шла быстрее
     $batch = [Math]::Min(16, [Math]::Max(4, 4 * (Get-OptInt 'ОдновременныхЗапросов')))
     $lastSave = Get-Date
@@ -4966,26 +4992,32 @@ reason - одним-двумя предложениями, почему выбр
         $script:Cfg.General['СтрокExcel'] = [string]([Math]::Max(100, 3 * (Get-OptInt 'СтрокExcel')))
         $script:Cfg.General['ДлиннаяСторонаКартинки'] = [string]([Math]::Max(2000, (Get-OptInt 'ДлиннаяСторонаКартинки')))
         for ($i = 0; $i -lt $list.Count; $i += $batch) {
-            if ($script:SecondErr.claude -ge 5 -or $script:SecondErr.gemini -ge 5) {
-                Clear-Status
-                Warn ("Повторная проверка остановлена: сервис не отвечает ($($script:SecondLast)). Остальные файлы остаются в «$($script:Cfg.ReviewFolder)», проверка продолжится при следующем запуске.")
-                break
+            foreach ($pv in @('claude', 'gemini')) {
+                if ($script:SecondErr[$pv] -ge 5 -and -not $dead.ContainsKey($pv)) {
+                    $dead[$pv] = $true
+                    Clear-Status
+                    Warn ("Повторная проверка: сервис не отвечает ($($script:SecondLast)). Файлы, которые он должен был проверить, остаются в «$($script:Cfg.ReviewFolder)» до следующего запуска.")
+                }
             }
+            if ($dead.Count -ge 2 -or (-not $solo -and $dead.Count -ge 1)) { break }
             $items = New-Object System.Collections.ArrayList
             for ($j = $i; $j -lt [Math]::Min($list.Count, $i + $batch); $j++) {
                 $rec = $list[$j]; $n++
+                # $who - кто даёт решающее мнение; $by - отметка в базе, кто проверял
+                $who = 'claude'; $by = 'обе'
+                if ($solo) { $who = $whoOf[$rec.id]; $by = $who; if ($dead.ContainsKey($who)) { continue } }
                 try {
-                    if (Find-DspMark $rec.name) { $rec.status = 'dsp'; continue }
+                    if (Find-DspMark $rec.name) { $rec.status = 'dsp'; $done[$rec.id] = 1; continue }
                     $c = Get-FileContent (Join-Rel $script:Root $rec.rel) $rec.name $rec.ext $rec.size
-                    if ($c.State -eq 'dsp') { Set-RecordResult $rec (New-LocalAnalysis 'не анализировался' '' 0 "пометка ДСП в тексте («$($c.Dsp)»)") 'dsp' 'документ ДСП, программа его не трогает'; continue }
-                    if ($c.State -ne 'ok' -and $c.State -ne 'meta') { $rec.an.second = $fp2; continue }
+                    if ($c.State -eq 'dsp') { Set-RecordResult $rec (New-LocalAnalysis 'не анализировался' '' 0 "пометка ДСП в тексте («$($c.Dsp)»)") 'dsp' 'документ ДСП, программа его не трогает'; $done[$rec.id] = 1; continue }
+                    if ($c.State -ne 'ok' -and $c.State -ne 'meta') { $rec.an.second = $fp2; $rec.an.secondBy = $by; $done[$rec.id] = 1; continue }
                     if ($c.Kind -eq 'pdf') { $c.Kind = 'meta' }
                     $date = (ConvertFrom-TicksText $rec.mtime).ToLocalTime().ToString('dd.MM.yyyy', $script:Inv)
                     $text = "ФАЙЛ`nИмя: $($rec.name)`nРасширение: $($rec.ext)`nДата изменения: $date`nСейчас лежит в папке: $(Get-RelParent $rec.rel)`nПри первой проверке предлагалась папка: $(Get-Str $rec.an 'folder'), уверенность $(Get-Val $rec.an 'confidence' 0)`n"
                     if ($c.Kind -eq 'image') { $text += "К сообщению приложено изображение первой страницы.`n" }
                     elseif ($c.Kind -eq 'text' -and $c.Text) { $text += "`nСОДЕРЖИМОЕ`n" + $c.Text + "`n" }
                     else { $text += "Содержимое файла не читается, есть только имя и свойства.`n" }
-                    [void]$items.Add(@{ Rec = $rec; Content = $c; Text = $text; G = $null; C = $null; G2 = $null; Net = $null })
+                    [void]$items.Add(@{ Rec = $rec; Content = $c; Text = $text; G = $null; C = $null; G2 = $null; Net = $null; Who = $who; By = $by; Fail = $false })
                 } catch { Write-Log "  повторная проверка $($rec.rel): $(Get-ErrText $_)" }
             }
             Show-Status ("  Повторная проверка: {0} из {1}" -f $n, $list.Count)
@@ -5002,9 +5034,13 @@ reason - одним-двумя предложениями, почему выбр
                     if (-not $it.G) { continue }
                     $t += "`nМНЕНИЕ ДРУГОЙ МОДЕЛИ`n" + (Format-Opinion 'Gemini' $it.G) + "`nПроверь это мнение и дай своё."
                 }
-                try { $it.Net = Start-SecondRequest 'claude' $system $it.Content $t $choices } catch { }
+                try { $it.Net = Start-SecondRequest $it.Who $system $it.Content $t $choices } catch { }
             }
-            foreach ($it in $items) { if ($it.Net) { $it.C = Complete-SecondRequest 'claude' $it.Net $choices } }
+            foreach ($it in $items) {
+                if (-not $it.Net) { continue }
+                $it.C = Complete-SecondRequest $it.Who $it.Net $choices
+                if (-not $it.C -and $it.Net.ContainsKey('HttpFail')) { $it.Fail = $true }
+            }
             # Спор: Gemini видит доводы Claude и отвечает окончательно
             foreach ($it in $items) {
                 $it.Net = $null
@@ -5016,11 +5052,13 @@ reason - одним-двумя предложениями, почему выбр
 
             foreach ($it in $items) {
                 $rec = $it.Rec
+                if ($solo -and $it.Fail) { continue }        # сбой сервиса: файл проверится при следующем запуске
+                $nm = 'Claude'; if ($it.Who -eq 'gemini') { $nm = 'Gemini' }
                 if (-not $it.C -or (-not $solo -and -not $it.G)) {
                     # Сервис не ответил или отказался: ещё одна попытка при следующем запуске, потом файл остаётся на разбор
                     $tries = 1 + [int](Get-Val $rec.an 'secondTries' 0)
                     $rec.an.secondTries = $tries
-                    if ($tries -ge 2) { $rec.an.second = $fp2; $kept++ }
+                    if ($tries -ge 2) { $rec.an.second = $fp2; $rec.an.secondBy = $it.By; $done[$rec.id] = 1; $kept++ }
                     continue
                 }
                 $final = $null
@@ -5033,11 +5071,11 @@ reason - одним-двумя предложениями, почему выбр
                 }
                 elseif ((Get-OpinionKey $it.G) -eq (Get-OpinionKey $it.C)) { $final = $it.C }
                 elseif ($it.G2 -and (Get-OpinionKey $it.G2) -eq (Get-OpinionKey $it.C)) { $final = $it.C }
-                $rec.an.second = $fp2
+                $rec.an.second = $fp2; $rec.an.secondBy = $it.By; $done[$rec.id] = 1
                 if (-not $final -or $final.folder -eq $script:Cfg.ReviewFolder) {
                     $kept++
                     $why = 'оставить на ручной разбор. ' + (Get-Str $it.C 'reason')
-                    if (-not $final -and $solo) { $why = 'Claude не уверен. ' + (Format-Opinion 'Claude' $it.C) }
+                    if (-not $final -and $solo) { $why = "$nm не уверен. " + (Format-Opinion $nm $it.C) }
                     elseif (-not $final) { $why = 'модели не сошлись. ' + (Format-Opinion 'Gemini' $it.G) + ' ' + (Format-Opinion 'Claude' $it.C) }
                     $rec.an.note = Limit-Text ('Повторная проверка: ' + $why) 600
                     Write-Log "  повторная проверка: $($rec.rel) остаётся на разбор ($why)"
@@ -5046,9 +5084,12 @@ reason - одним-двумя предложениями, почему выбр
                 $folder = [string]$final.folder
                 if ($folder -eq $script:NewFolderMark) {
                     $name = Get-Str $final 'new_folder'
-                    if (-not $name -or (Get-FolderTemplate $name) -or $name -eq $script:Cfg.ReviewFolder -or $name -eq $script:Cfg.ProtectedFolder) { $kept++; continue }
+                    if (-not $name -or $name -eq $script:Cfg.ReviewFolder -or $name -eq $script:Cfg.ProtectedFolder) { $kept++; continue }
                     if (-not $script:Meta.ContainsKey('extraFolders') -or -not ($script:Meta.extraFolders -is [System.Collections.IDictionary])) { $script:Meta.extraFolders = @{} }
+                    # Такая папка уже есть (в структуре или создана раньше, в том числе для соседнего файла): берём её, а не оставляем файл на разбор
                     $have = ''
+                    $tpl = Get-FolderTemplate $name
+                    if ($tpl) { $have = [string]$tpl.Path }
                     foreach ($k in @($script:Meta.extraFolders.Keys)) { if ((Get-NormKey $k) -eq (Get-NormKey $name)) { $have = [string]$k } }
                     if (-not $have) { $script:Meta.extraFolders[$name] = (Get-Str $final 'new_folder_desc'); $have = $name; $created++; Write-Log "  повторная проверка: новая папка «$name» - $(Get-Str $final 'new_folder_desc')" }
                     $folder = $have
@@ -5060,7 +5101,7 @@ reason - одним-двумя предложениями, почему выбр
                 }
                 $rec.an.confidence = [Math]::Max((Get-OptNum 'ПорогУверенности'), 0.9)
                 $rec.an.method = 'Gemini и Claude'
-                if ($solo) { $rec.an.method = 'Claude, повторная проверка' }
+                if ($solo) { $rec.an.method = "$nm, повторная проверка" }
                 foreach ($k in @('title', 'description', 'doc_type', 'doc_date', 'vnd_name', 'insurance_kind')) { $v = Get-Str $final $k; if ($v) { $rec.an[$k] = $v } }
                 $rec.an.title = Limit-Text (ConvertTo-SafeName (Get-Str $rec.an 'title')) (Get-OptInt 'МаксДлинаНазвания')
                 if ($folder -like '*{наименование ВНД}*') { $rec.an.vnd_name = Add-VndName (Get-Str $rec.an 'vnd_name') }
@@ -5078,6 +5119,11 @@ reason - одним-двумя предложениями, почему выбр
         Save-Meta; Save-Db
     }
     Say ("  Повторная проверка: нашли папку для {0} файлов, новых папок создано: {1}, остаются в «{2}»: {3}." -f $moved, $created, $script:Cfg.ReviewFolder, $kept)
+    $left = $list.Count - $done.Count
+    if ($left -gt 0) {
+        $why = ''; if ($script:SecondLast) { $why = " Последний ответ сервиса - $($script:SecondLast)." }
+        Warn ("Повторная проверка: {0} файлов проверить не удалось (сервис не ответил), они пока остаются в «{1}».{2} Запустите программу ещё раз позже - проверка продолжится с этих файлов." -f $left, $script:Cfg.ReviewFolder, $why)
+    }
 }
 
 # =====================================================================

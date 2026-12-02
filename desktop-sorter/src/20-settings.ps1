@@ -52,7 +52,7 @@ $script:Defaults = @{
     'НаРазборПоГодамИТемам'              = 'да'
     'ПересматриватьТемыНаРазбор'         = 'да'
     'ПовторнаяПроверкаНаРазбор'          = 'да'
-    'ПовторнуюПроверкуДелает'            = 'claude'
+    'ПовторнуюПроверкуДелает'            = 'другая модель'
     'ВНДПоПравилам'                      = 'да'
     'ПапкиСВНД'                          = 'СТП_КМТФ, НМД КМТФ'
     'ЧитатьФайлыСДлиннымПутём'           = 'да'
@@ -204,7 +204,7 @@ function Initialize-Config([string]$path) {
     $script:Cfg.SecondFolders = $second.ToArray()
     $script:LongPathsOff = -not (Get-OptBool 'ЧитатьФайлыСДлиннымПутём')
     $who = (Get-Opt 'ПовторнуюПроверкуДелает').Trim().ToLowerInvariant()
-    if ($who -ne 'claude' -and $who -ne 'gemini и claude') { throw 'Файл настроек: «ПовторнуюПроверкуДелает» должно быть «claude» или «gemini и claude».' }
+    if (@('claude', 'gemini', 'другая модель', 'gemini и claude') -notcontains $who) { throw 'Файл настроек: «ПовторнуюПроверкуДелает» должно быть «другая модель», «claude», «gemini» или «gemini и claude».' }
 
     # Особые папки
     $script:Cfg.ReviewFolder    = ConvertTo-SafeName (Get-Opt 'ПапкаНаРазбор')
