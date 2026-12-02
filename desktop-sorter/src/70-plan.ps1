@@ -219,6 +219,21 @@ function Resolve-TargetName([string]$dstDir, [string]$base, [string]$stamp, [str
     return @{ Error = 'не удалось подобрать свободное имя' }
 }
 
+function Test-ImageKit($imgs, [string]$folderName) {
+    # Комплект сканов: у страниц общее название и номер («правление001», «HPSCANNER0454»),
+    # либо у папки собственное название документа (а не «Новая папка», «screens», «фото»).
+    $bases = @{}
+    foreach ($r in $imgs) {
+        $b = ((Get-NameNoExt $r.Rec.name) -replace '[\s_\-()\d]+$', '').Trim().ToLowerInvariant()
+        if ($b.Length -ge 3) { $bases[$b] = 1 + [int]$bases[$b] }
+    }
+    $top = 0
+    foreach ($v in $bases.Values) { if ($v -gt $top) { $top = $v } }
+    if (($top * 5) -ge ($imgs.Count * 4)) { return $true }
+    if ($folderName -match '^\d+$') { return $false }
+    return ($folderName -notmatch '^(новая папка|new folder|screens?|скрин\w*|снимк\w*|фото\w*|photos?|pictures|images?|img|jpe?g|png|pdf|scans?|сканы?|assets|source|generated|fwd|разное|misc|word|excel)[\s\d()]*$')
+}
+
 function Join-ImageSets($rows) {
     # Папка со сканами страниц или фотографиями: картинки из одной папки не разлучаются.
     # Если большинство картинок папки идёт в одно место, туда же идут остальные файлы папки, а имена сохраняются
@@ -240,8 +255,12 @@ function Join-ImageSets($rows) {
         $list = $byDir[$k]
         $imgs = @($list | Where-Object { $script:ExtImage -contains $_.Rec.ext })
         if ($imgs.Count -lt 3 -or ($imgs.Count * 5) -lt ($list.Count * 4)) { continue }      # картинок меньше трёх или меньше 80 % файлов
+        $srcDir0 = Get-RelParent $imgs[0].Rec.rel
+        if (-not (Test-ImageKit $imgs (Get-RelName $srcDir0))) { continue }
         $mov = @($imgs | Where-Object { $_.Movable -and $_.DstDir -and $_.Template })
-        if ($mov.Count -lt 3) { continue }
+        $heldImgs = @($imgs | Where-Object { $_.ContainsKey('MapHold') -and $_.MapHold })
+        if ($mov.Count -eq 0) { continue }
+        if (-not $script:Map.Active -and $mov.Count -lt 3) { continue }
         $cnt = @{}; $sample = @{}
         foreach ($r in $mov) {
             $dk = $r.DstDir.ToLowerInvariant()
@@ -250,7 +269,23 @@ function Join-ImageSets($rows) {
         }
         $best = ''
         foreach ($dk in @($cnt.Keys | Sort-Object)) { if (-not $best -or $cnt[$dk] -gt $cnt[$best]) { $best = $dk } }
-        if (($cnt[$best] * 5) -lt ($mov.Count * 3)) { continue }       # явного большинства (60 %) нет: картинки разные, раскладываются по одной
+        $pages = $mov.Count + $heldImgs.Count
+        $kitName = Get-RelName $srcDir0
+        if (($cnt[$best] * 5) -lt ($pages * 3)) {
+            # явного большинства (60 %) нет
+            if (-not $script:Map.Active) { continue }                   # обычный разбор: картинки раскладываются по одной
+            # раскладка по карте: страницы указывают на разные дела, принадлежность комплекта неясна - он остаётся на месте целиком
+            foreach ($r in $list) {
+                $held = ($r.ContainsKey('MapHold') -and $r.MapHold)
+                if (-not $r.Movable -and -not $held) { continue }
+                $r.Movable = $false; $r.MapHold = $false; $r.Pending = $false; $r.DstDir = $srcDir0
+                $r.Note = "Проверить: комплект сканов «$kitName». Страницы по карте относятся к разным делам, принадлежность комплекта неясна. Оставлен на месте целиком до решения."
+            }
+            continue
+        }
+        $mixed = ($cnt.Count -gt 1 -or $heldImgs.Count -gt 0)
+        $unsure = ($script:Map.Active -and ($cnt[$best] * 5) -lt ($pages * 4))      # большинство меньше 80 %: нужно подтверждение
+        $anyPend = (@($list | Where-Object { $_.ContainsKey('Pending') -and $_.Pending }).Count -gt 0)
         $src = $sample[$best]
         $srcDir = Get-RelParent $src.Rec.rel
         $folderName = ConvertTo-SafeName (Get-RelName $srcDir)
@@ -263,6 +298,11 @@ function Join-ImageSets($rows) {
             if ($held) { $r.Movable = $true; $r.MapHold = $false; $r.Note = '' }
             $r.DstDir = $dst; $r.Template = $src.Template; $r.Rec.keepName = $true
             $r.Note = (("файлы из папки «{0}» держатся вместе, имена сохранены. " -f (Get-RelName $srcDir)) + $r.Note).Trim()
+            # Комплект переезжает только целиком: если хоть одна страница ждёт подтверждения, ждут все
+            if ($unsure -or $anyPend) { $r.Pending = $true }
+            if ($mixed -and $script:Map.Active) {
+                $r.Note = ("Проверить: страницы комплекта по карте относятся к разным делам, предложена папка большинства страниц. " + $r.Note).Trim()
+            }
         }
     }
 }
@@ -292,7 +332,7 @@ function Build-Plan([bool]$draft) {
     # Возвращает список строк плана. Черновик ($draft) - только папки назначения, без имён:
     # он нужен, чтобы найти большие папки до составления настоящего плана.
     $script:NameSeq = @{}
-    $script:Map.Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 }
+    $script:Map.Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0; Pend = 0 }
     $thr = Get-OptNum 'ПорогУверенности'
     $rows = New-Object System.Collections.ArrayList
     $byRel = @{}
@@ -451,6 +491,12 @@ function Build-Plan([bool]$draft) {
         }
         $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName -or ($row.ContainsKey('NoRename') -and $row.NoRename)
         $pn = Get-PlannedName $rec $row.An $noRename
+        if (-not $noRename -and $row.ContainsKey('MapName') -and $row.MapName) {
+            # Название задано в карте раскладки: к нему добавляется дата и расширение, как у остальных файлов
+            $ext0 = Get-ExtRaw $rec.name
+            $st0 = Get-DateStamp $rec.mtime
+            $pn = @{ Name = ($row.MapName + ' ' + $st0 + $ext0); Base = $row.MapName; Stamp = $st0; Ext = $ext0 }
+        }
         if ($noRename) {
             $res = Resolve-TargetName $row.DstDir (Get-NameNoExt $rec.name) '' (Get-ExtRaw $rec.name) $rec.rel $taken
         } elseif ($pn.ContainsKey('Stamp')) {
@@ -478,6 +524,11 @@ function Build-Plan([bool]$draft) {
         elseif ($sameName) { $row.Action = 'перемещение' }
         else { $row.Action = 'перемещение и переименование' }
         if ($row.Kind -eq 'page' -and $row.Action -ne 'нет') { $row.Action = 'перенос страницы с её папкой' }
+        # Строка карты «Проверить предложение»: в плане видно, куда и под каким именем пойдёт файл, но он ждёт подтверждения
+        if ($row.ContainsKey('Pending') -and $row.Pending -and $row.Action -ne 'нет') {
+            $row.PendAction = $row.Action; $row.Action = $script:PendMark
+            $script:Map.Stats.Pend++
+        }
     }
 
     # --- Файлы запуска идут за своим инструментом
@@ -489,7 +540,8 @@ function Build-Plan([bool]$draft) {
         $row.DstDir = $main.DstDir
         $row.Note = "файл запуска инструмента «$($main.Rec.name)», переносится вместе с ним"
         $srcDir = Get-RelParent $row.Rec.rel
-        if ($main.Action -eq 'нет' -or [string]::Equals($row.DstDir, $srcDir, [StringComparison]::OrdinalIgnoreCase)) { $row.DstDir = $srcDir; continue }
+        # Пока инструмент ждёт подтверждения, его файл запуска тоже остаётся на месте
+        if ($main.Action -eq 'нет' -or $main.Action -eq $script:PendMark -or [string]::Equals($row.DstDir, $srcDir, [StringComparison]::OrdinalIgnoreCase)) { $row.DstDir = $srcDir; continue }
         $ext = Get-ExtRaw $row.Rec.name
         $stem = $row.Rec.name.Substring(0, $row.Rec.name.Length - $ext.Length)
         $res = Resolve-TargetName $row.DstDir $stem '' $ext $row.Rec.rel $taken

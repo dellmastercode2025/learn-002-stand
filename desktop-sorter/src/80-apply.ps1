@@ -110,7 +110,7 @@ function Remove-EmptyDirs {
 function Invoke-Apply($rows) {
     # Выполняет план. Возвращает @{ Moved; Renamed; Errors (список строк); Dirs; Removed }
     $res = @{ Moved = 0; Renamed = 0; Skipped = 0; Errors = (New-Object System.Collections.ArrayList); Dirs = 0; Removed = 0 }
-    $todo = @($rows | Where-Object { $_.action -ne 'нет' })
+    $todo = @($rows | Where-Object { $_.action -ne 'нет' -and $_.action -ne $script:PendMark })
 
     # --- Папки
     $dirs = New-Object System.Collections.ArrayList

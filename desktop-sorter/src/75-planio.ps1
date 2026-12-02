@@ -196,14 +196,19 @@ function Read-XlsxRows([string]$path) {
 # ---------------------------------------------------------------------
 #  Сохранение плана
 # ---------------------------------------------------------------------
-$script:PlanHead = @('№', 'Код', 'Исходная папка', 'Исходное имя', 'Папка назначения', 'Новое имя', 'Действие', 'Вид документа', 'Описание', 'Уверенность', 'Способ', 'Примечание')
+$script:PlanHead = @('№', 'Код', 'Исходная папка', 'Исходное имя', 'Папка назначения', 'Новое имя', 'Действие', 'Вид документа', 'Описание', 'Уверенность', 'Способ', 'Примечание', 'Подтверждаю')
+
+function Test-PlanYes([string]$v) {
+    # Отметка в столбце «Подтверждаю»
+    return (@('да', 'д', 'yes', 'y', '+', '1', 'ок', 'ok') -contains $v.Trim().ToLowerInvariant())
+}
 
 function Get-PlanStats($rows) {
-    $s = @{ Total = 0; Move = 0; Rename = 0; None = 0; Review = 0; Dsp = 0; Protected = 0; Locked = 0 }
+    $s = @{ Total = 0; Move = 0; Rename = 0; None = 0; Review = 0; Dsp = 0; Protected = 0; Locked = 0; Pending = 0 }
     foreach ($row in $rows) {
         $s.Total++
-        if ($row.Action -eq 'нет') { $s.None++ } elseif ($row.Action -eq 'переименование') { $s.Rename++ } else { $s.Move++ }
-        if ($row.Action -ne 'нет' -and (Test-RelUnder $row.DstDir $script:Cfg.ReviewFolder)) { $s.Review++ }
+        if ($row.Action -eq 'нет') { $s.None++ } elseif ($row.Action -eq $script:PendMark) { $s.Pending++ } elseif ($row.Action -eq 'переименование') { $s.Rename++ } else { $s.Move++ }
+        if ($row.Action -ne 'нет' -and $row.Action -ne $script:PendMark -and (Test-RelUnder $row.DstDir $script:Cfg.ReviewFolder)) { $s.Review++ }
         if ($row.Rec.status -eq 'dsp') { $s.Dsp++ }
         if ($row.Rec.status -eq 'protected') { $s.Protected++ }
         if ($row.Rec.status -eq 'locked') { $s.Locked++ }
@@ -228,6 +233,7 @@ function Save-Plan($rows) {
         }
         if ($row.Unit) { $o.unitSrc = $row.Unit.Folder }
         if ($row.ContainsKey('UnitDst')) { $o.unitDst = $row.UnitDst }
+        if ($row.ContainsKey('PendAction')) { $o.pending = $row.PendAction }
         Add-JsonValue $sbp $o
         [void]$sbp.Append("`n")
     }
@@ -244,7 +250,7 @@ function Save-Plan($rows) {
         if ($an -and (Get-Str $an 'method') -ne 'не анализировался') { $conf = [double](Get-Val $an 'confidence' 0) }
         $dstDir = $row.DstDir; $dstName = $row.DstName
         if ($row.Action -eq 'нет') { $dstDir = ''; $dstName = '' }
-        [void]$table.Add(@($n, $rec.id, (Get-RelParent $rec.rel), $rec.name, $dstDir, $dstName, $row.Action, (Get-Str $an 'doc_type'), (Get-Str $an 'description'), $conf, (Get-Str $an 'method'), $row.Note))
+        [void]$table.Add(@($n, $rec.id, (Get-RelParent $rec.rel), $rec.name, $dstDir, $dstName, $row.Action, (Get-Str $an 'doc_type'), (Get-Str $an 'description'), $conf, (Get-Str $an 'method'), $row.Note, ''))
     }
     $folders = New-Object System.Collections.ArrayList
     [void]$folders.Add(@('Папки структуры. В столбце «Папка назначения» можно указывать только их. Вместо слов в фигурных скобках пишите своё значение, например: Договоры\2025', 'Что попадает'))
@@ -257,7 +263,7 @@ function Save-Plan($rows) {
     [void]$skip.Add(@('Папка', 'Почему не разбирается'))
     foreach ($s in $script:Scan.Skipped) { [void]$skip.Add(@($s.Rel, $s.Reason)) }
     $sheets = @(
-        @{ Name = 'План'; Rows = $table.ToArray(); Widths = @(6, 14, 34, 44, 44, 50, 26, 20, 60, 12, 16, 50); Wrap = @(8, 11) },
+        @{ Name = 'План'; Rows = $table.ToArray(); Widths = @(6, 14, 34, 44, 44, 50, 26, 20, 60, 12, 16, 50, 16); Wrap = @(8, 11) },
         @{ Name = 'Папки'; Rows = $folders.ToArray(); Widths = @(80, 110); Wrap = @(1) },
         @{ Name = 'Пропущено'; Rows = $skip.ToArray(); Widths = @(70, 70); Wrap = @() }
     )
@@ -408,15 +414,15 @@ function Read-Plan {
         catch { throw ('Файл плана «' + $script:FileNames.PlanXlsx + '» не читается: ' + (Get-ErrText $_) + '. Закройте его в Excel и повторите.') }
     }
 
-    $edited = 0
+    $edited = 0; $confirmed = 0
     $rejected = New-Object System.Collections.ArrayList
     if ($table -and $table.Count -gt 1) {
         # Столбцы ищутся по заголовкам, поэтому их можно переставлять
-        $colId = ''; $colDir = ''; $colName = ''; $colSrc = ''
+        $colId = ''; $colDir = ''; $colName = ''; $colSrc = ''; $colOk = ''
         $head = $table[0]
         foreach ($k in @($head.Keys)) {
             $t = ([string]$head[$k]).Trim()
-            if ($t -eq 'Код') { $colId = $k } elseif ($t -eq 'Папка назначения') { $colDir = $k } elseif ($t -eq 'Новое имя') { $colName = $k } elseif ($t -eq 'Исходное имя') { $colSrc = $k }
+            if ($t -eq 'Код') { $colId = $k } elseif ($t -eq 'Папка назначения') { $colDir = $k } elseif ($t -eq 'Новое имя') { $colName = $k } elseif ($t -eq 'Исходное имя') { $colSrc = $k } elseif ($t -eq 'Подтверждаю') { $colOk = $k }
         }
         if (-not $colId -or -not $colDir -or -not $colName) { throw "В файле плана «$source» не найдены столбцы «Код», «Папка назначения» и «Новое имя»." }
         for ($i = 1; $i -lt $table.Count; $i++) {
@@ -435,7 +441,13 @@ function Read-Plan {
             $newName = ''; if ($t.ContainsKey($colName)) { $newName = ([string]$t[$colName]).Trim() }
             $oldDir = [string]$r.dstDir; $oldName = [string]$r.dstName
             if ($r.action -eq 'нет') { $oldDir = ''; $oldName = '' }
-            if ($newDir -eq $oldDir -and $newName -eq $oldName) { continue }
+            if ($newDir -eq $oldDir -and $newName -eq $oldName) {
+                # Строка, которая ждёт подтверждения: отметка «да» в столбце «Подтверждаю» разрешает перемещение
+                if ($r.action -eq $script:PendMark -and $colOk -and $t.ContainsKey($colOk) -and (Test-PlanYes ([string]$t[$colOk])) -and $r.ContainsKey('pending') -and $r.pending) {
+                    $r.action = [string]$r.pending; $confirmed++
+                }
+                continue
+            }
             if ($r.kind -eq 'unit' -or $r.kind -eq 'attached' -or $r.kind -eq 'page') {
                 [void]$rejected.Add("строка $($i + 1): «$(Get-RelName ([string]$r.src))» переносится вместе с другими файлами, правка не применена")
                 continue
@@ -485,5 +497,6 @@ function Read-Plan {
             $edited++
         }
     }
-    return @{ Rows = $rows; Edited = $edited; Rejected = $rejected.ToArray(); Source = $source; Created = [string]$plan.created }
+    $waiting = @($rows | Where-Object { $_.action -eq $script:PendMark }).Count
+    return @{ Rows = $rows; Edited = $edited; Confirmed = $confirmed; Waiting = $waiting; Rejected = $rejected.ToArray(); Source = $source; Created = [string]$plan.created }
 }

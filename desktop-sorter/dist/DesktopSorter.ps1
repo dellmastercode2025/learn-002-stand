@@ -5574,6 +5574,21 @@ function Resolve-TargetName([string]$dstDir, [string]$base, [string]$stamp, [str
     return @{ Error = 'не удалось подобрать свободное имя' }
 }
 
+function Test-ImageKit($imgs, [string]$folderName) {
+    # Комплект сканов: у страниц общее название и номер («правление001», «HPSCANNER0454»),
+    # либо у папки собственное название документа (а не «Новая папка», «screens», «фото»).
+    $bases = @{}
+    foreach ($r in $imgs) {
+        $b = ((Get-NameNoExt $r.Rec.name) -replace '[\s_\-()\d]+$', '').Trim().ToLowerInvariant()
+        if ($b.Length -ge 3) { $bases[$b] = 1 + [int]$bases[$b] }
+    }
+    $top = 0
+    foreach ($v in $bases.Values) { if ($v -gt $top) { $top = $v } }
+    if (($top * 5) -ge ($imgs.Count * 4)) { return $true }
+    if ($folderName -match '^\d+$') { return $false }
+    return ($folderName -notmatch '^(новая папка|new folder|screens?|скрин\w*|снимк\w*|фото\w*|photos?|pictures|images?|img|jpe?g|png|pdf|scans?|сканы?|assets|source|generated|fwd|разное|misc|word|excel)[\s\d()]*$')
+}
+
 function Join-ImageSets($rows) {
     # Папка со сканами страниц или фотографиями: картинки из одной папки не разлучаются.
     # Если большинство картинок папки идёт в одно место, туда же идут остальные файлы папки, а имена сохраняются
@@ -5595,8 +5610,12 @@ function Join-ImageSets($rows) {
         $list = $byDir[$k]
         $imgs = @($list | Where-Object { $script:ExtImage -contains $_.Rec.ext })
         if ($imgs.Count -lt 3 -or ($imgs.Count * 5) -lt ($list.Count * 4)) { continue }      # картинок меньше трёх или меньше 80 % файлов
+        $srcDir0 = Get-RelParent $imgs[0].Rec.rel
+        if (-not (Test-ImageKit $imgs (Get-RelName $srcDir0))) { continue }
         $mov = @($imgs | Where-Object { $_.Movable -and $_.DstDir -and $_.Template })
-        if ($mov.Count -lt 3) { continue }
+        $heldImgs = @($imgs | Where-Object { $_.ContainsKey('MapHold') -and $_.MapHold })
+        if ($mov.Count -eq 0) { continue }
+        if (-not $script:Map.Active -and $mov.Count -lt 3) { continue }
         $cnt = @{}; $sample = @{}
         foreach ($r in $mov) {
             $dk = $r.DstDir.ToLowerInvariant()
@@ -5605,7 +5624,23 @@ function Join-ImageSets($rows) {
         }
         $best = ''
         foreach ($dk in @($cnt.Keys | Sort-Object)) { if (-not $best -or $cnt[$dk] -gt $cnt[$best]) { $best = $dk } }
-        if (($cnt[$best] * 5) -lt ($mov.Count * 3)) { continue }       # явного большинства (60 %) нет: картинки разные, раскладываются по одной
+        $pages = $mov.Count + $heldImgs.Count
+        $kitName = Get-RelName $srcDir0
+        if (($cnt[$best] * 5) -lt ($pages * 3)) {
+            # явного большинства (60 %) нет
+            if (-not $script:Map.Active) { continue }                   # обычный разбор: картинки раскладываются по одной
+            # раскладка по карте: страницы указывают на разные дела, принадлежность комплекта неясна - он остаётся на месте целиком
+            foreach ($r in $list) {
+                $held = ($r.ContainsKey('MapHold') -and $r.MapHold)
+                if (-not $r.Movable -and -not $held) { continue }
+                $r.Movable = $false; $r.MapHold = $false; $r.Pending = $false; $r.DstDir = $srcDir0
+                $r.Note = "Проверить: комплект сканов «$kitName». Страницы по карте относятся к разным делам, принадлежность комплекта неясна. Оставлен на месте целиком до решения."
+            }
+            continue
+        }
+        $mixed = ($cnt.Count -gt 1 -or $heldImgs.Count -gt 0)
+        $unsure = ($script:Map.Active -and ($cnt[$best] * 5) -lt ($pages * 4))      # большинство меньше 80 %: нужно подтверждение
+        $anyPend = (@($list | Where-Object { $_.ContainsKey('Pending') -and $_.Pending }).Count -gt 0)
         $src = $sample[$best]
         $srcDir = Get-RelParent $src.Rec.rel
         $folderName = ConvertTo-SafeName (Get-RelName $srcDir)
@@ -5618,6 +5653,11 @@ function Join-ImageSets($rows) {
             if ($held) { $r.Movable = $true; $r.MapHold = $false; $r.Note = '' }
             $r.DstDir = $dst; $r.Template = $src.Template; $r.Rec.keepName = $true
             $r.Note = (("файлы из папки «{0}» держатся вместе, имена сохранены. " -f (Get-RelName $srcDir)) + $r.Note).Trim()
+            # Комплект переезжает только целиком: если хоть одна страница ждёт подтверждения, ждут все
+            if ($unsure -or $anyPend) { $r.Pending = $true }
+            if ($mixed -and $script:Map.Active) {
+                $r.Note = ("Проверить: страницы комплекта по карте относятся к разным делам, предложена папка большинства страниц. " + $r.Note).Trim()
+            }
         }
     }
 }
@@ -5647,7 +5687,7 @@ function Build-Plan([bool]$draft) {
     # Возвращает список строк плана. Черновик ($draft) - только папки назначения, без имён:
     # он нужен, чтобы найти большие папки до составления настоящего плана.
     $script:NameSeq = @{}
-    $script:Map.Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 }
+    $script:Map.Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0; Pend = 0 }
     $thr = Get-OptNum 'ПорогУверенности'
     $rows = New-Object System.Collections.ArrayList
     $byRel = @{}
@@ -5806,6 +5846,12 @@ function Build-Plan([bool]$draft) {
         }
         $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName -or ($row.ContainsKey('NoRename') -and $row.NoRename)
         $pn = Get-PlannedName $rec $row.An $noRename
+        if (-not $noRename -and $row.ContainsKey('MapName') -and $row.MapName) {
+            # Название задано в карте раскладки: к нему добавляется дата и расширение, как у остальных файлов
+            $ext0 = Get-ExtRaw $rec.name
+            $st0 = Get-DateStamp $rec.mtime
+            $pn = @{ Name = ($row.MapName + ' ' + $st0 + $ext0); Base = $row.MapName; Stamp = $st0; Ext = $ext0 }
+        }
         if ($noRename) {
             $res = Resolve-TargetName $row.DstDir (Get-NameNoExt $rec.name) '' (Get-ExtRaw $rec.name) $rec.rel $taken
         } elseif ($pn.ContainsKey('Stamp')) {
@@ -5833,6 +5879,11 @@ function Build-Plan([bool]$draft) {
         elseif ($sameName) { $row.Action = 'перемещение' }
         else { $row.Action = 'перемещение и переименование' }
         if ($row.Kind -eq 'page' -and $row.Action -ne 'нет') { $row.Action = 'перенос страницы с её папкой' }
+        # Строка карты «Проверить предложение»: в плане видно, куда и под каким именем пойдёт файл, но он ждёт подтверждения
+        if ($row.ContainsKey('Pending') -and $row.Pending -and $row.Action -ne 'нет') {
+            $row.PendAction = $row.Action; $row.Action = $script:PendMark
+            $script:Map.Stats.Pend++
+        }
     }
 
     # --- Файлы запуска идут за своим инструментом
@@ -5844,7 +5895,8 @@ function Build-Plan([bool]$draft) {
         $row.DstDir = $main.DstDir
         $row.Note = "файл запуска инструмента «$($main.Rec.name)», переносится вместе с ним"
         $srcDir = Get-RelParent $row.Rec.rel
-        if ($main.Action -eq 'нет' -or [string]::Equals($row.DstDir, $srcDir, [StringComparison]::OrdinalIgnoreCase)) { $row.DstDir = $srcDir; continue }
+        # Пока инструмент ждёт подтверждения, его файл запуска тоже остаётся на месте
+        if ($main.Action -eq 'нет' -or $main.Action -eq $script:PendMark -or [string]::Equals($row.DstDir, $srcDir, [StringComparison]::OrdinalIgnoreCase)) { $row.DstDir = $srcDir; continue }
         $ext = Get-ExtRaw $row.Rec.name
         $stem = $row.Rec.name.Substring(0, $row.Rec.name.Length - $ext.Length)
         $res = Resolve-TargetName $row.DstDir $stem '' $ext $row.Rec.rel $taken
@@ -5864,19 +5916,23 @@ function Get-ExtRaw([string]$name) {
 # =====================================================================
 #  Карта раскладки: готовое решение пользователя, в какую папку положить каждый файл.
 #  Это файл «Карта раскладки.csv» рядом с программой (разделитель - точка с запятой, UTF-8):
-#     Код;Исходный путь;Папка;Действие;Проверить
+#     Код;Исходный путь;Папка;Действие;Проверить;Имя
 #  Код            - код файла из плана разбора;
 #  Исходный путь  - где файл лежал, когда составлялась карта (запасной способ найти файл);
 #  Папка          - куда положить, путь от рабочего стола; пусто - файл не трогается;
 #  Действие       - пояснение для строк без папки («Оставить на месте», «Определить дело»…);
-#  Проверить      - что человеку стоит проверить по этому файлу, попадает в примечание плана.
+#  Проверить      - что человеку стоит проверить по этому файлу, попадает в примечание плана;
+#  Имя            - необязательно: своё название файла вместо подобранного программой (без даты и расширения).
+#  Строка с действием «Проверить предложение» показывается в плане с предлагаемой папкой, но файл не перемещается,
+#  пока пользователь не подтвердит её в файле «План разбора.xlsx» (столбец «Подтверждаю»).
 #  Пока карта есть, она важнее решений модели: шаги с моделью, которые подбирают папки
 #  (повторная проверка, темы, порядок в больших папках), не выполняются.
 #  Документы ДСП и занятые файлы карта не затрагивает. Файлы, которые пользователь переложил сам, остаются где лежат.
 # =====================================================================
 
 $script:MapMark = 'Карта раскладки'
-$script:Map = @{ Active = $false; ById = @{}; ByRel = @{}; Count = 0; Path = ''; Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 } }
+$script:PendMark = 'ждёт подтверждения'
+$script:Map = @{ Active = $false; ById = @{}; ByRel = @{}; Count = 0; Path = ''; Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0; Pend = 0 } }
 
 function Test-MapDir([string]$dir) {
     # Папка из карты: только путь внутри рабочего стола, из допустимых для Windows названий
@@ -5894,7 +5950,7 @@ function Test-MapDir([string]$dir) {
 
 function Read-PlacementMap {
     # Читает карту раскладки. Нет файла - программа работает как раньше.
-    $script:Map = @{ Active = $false; ById = @{}; ByRel = @{}; Count = 0; Path = ''; Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 } }
+    $script:Map = @{ Active = $false; ById = @{}; ByRel = @{}; Count = 0; Path = ''; Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0; Pend = 0 } }
     $name = (Get-Opt 'КартаРаскладки').Trim()
     if (-not $name) { return }
     $p = $name
@@ -5908,14 +5964,15 @@ function Read-PlacementMap {
     foreach ($need in @('Код', 'Папка')) {
         if ($cols -notcontains $need) { throw ('Карта раскладки «' + $name + '»: нет колонки «' + $need + '». Нужны колонки: Код; Исходный путь; Папка; Действие; Проверить.') }
     }
-    $hasRel = ($cols -contains 'Исходный путь'); $hasAct = ($cols -contains 'Действие'); $hasChk = ($cols -contains 'Проверить')
+    $hasRel = ($cols -contains 'Исходный путь'); $hasAct = ($cols -contains 'Действие'); $hasChk = ($cols -contains 'Проверить'); $hasName = ($cols -contains 'Имя')
     $n = 1
     foreach ($l in $lines) {
         $n++
         $id = ([string]$l.'Код').Trim()
         $dir = (([string]$l.'Папка') -replace '\s+', ' ').Trim().Trim('\')
         if (-not (Test-MapDir $dir)) { throw ("Карта раскладки «$name», строка ${n}: папка «$dir» не подходит. Нужен путь внутри рабочего стола без знаков < > : `" / | ? * и без точки или пробела в конце названия.") }
-        $e = @{ Dir = $dir; Action = ''; Check = '' }
+        $e = @{ Dir = $dir; Action = ''; Check = ''; Name = '' }
+        if ($hasName) { $e.Name = (([string]$l.'Имя') -replace '\s+', ' ').Trim() }
         if ($hasAct) { $e.Action = ([string]$l.'Действие').Trim() }
         if ($hasChk) { $e.Check = (([string]$l.'Проверить') -replace '\s+', ' ').Trim() }
         if ($id) { $script:Map.ById[$id] = $e }
@@ -5970,8 +6027,11 @@ function Set-MapRow($row) {
         $old = ((Get-Str $rec.an 'folder') -replace '\\?\{.*$', '').Trim('\')
         if ($old -and (Test-NoRenameDir $old)) { $row.NoRename = $true }
     }
+    if ($e.Name) { $row.MapName = ConvertTo-SafeName $e.Name }
     $script:Map.Stats.Move++
     if ($check) { $script:Map.Stats.Check++ }
+    # «Проверить предложение»: папка показывается в плане, файл ждёт подтверждения
+    if ($e.Action -like 'Проверить*') { $row.Pending = $true }
     return $true
 }
 
@@ -6598,14 +6658,19 @@ function Read-XlsxRows([string]$path) {
 # ---------------------------------------------------------------------
 #  Сохранение плана
 # ---------------------------------------------------------------------
-$script:PlanHead = @('№', 'Код', 'Исходная папка', 'Исходное имя', 'Папка назначения', 'Новое имя', 'Действие', 'Вид документа', 'Описание', 'Уверенность', 'Способ', 'Примечание')
+$script:PlanHead = @('№', 'Код', 'Исходная папка', 'Исходное имя', 'Папка назначения', 'Новое имя', 'Действие', 'Вид документа', 'Описание', 'Уверенность', 'Способ', 'Примечание', 'Подтверждаю')
+
+function Test-PlanYes([string]$v) {
+    # Отметка в столбце «Подтверждаю»
+    return (@('да', 'д', 'yes', 'y', '+', '1', 'ок', 'ok') -contains $v.Trim().ToLowerInvariant())
+}
 
 function Get-PlanStats($rows) {
-    $s = @{ Total = 0; Move = 0; Rename = 0; None = 0; Review = 0; Dsp = 0; Protected = 0; Locked = 0 }
+    $s = @{ Total = 0; Move = 0; Rename = 0; None = 0; Review = 0; Dsp = 0; Protected = 0; Locked = 0; Pending = 0 }
     foreach ($row in $rows) {
         $s.Total++
-        if ($row.Action -eq 'нет') { $s.None++ } elseif ($row.Action -eq 'переименование') { $s.Rename++ } else { $s.Move++ }
-        if ($row.Action -ne 'нет' -and (Test-RelUnder $row.DstDir $script:Cfg.ReviewFolder)) { $s.Review++ }
+        if ($row.Action -eq 'нет') { $s.None++ } elseif ($row.Action -eq $script:PendMark) { $s.Pending++ } elseif ($row.Action -eq 'переименование') { $s.Rename++ } else { $s.Move++ }
+        if ($row.Action -ne 'нет' -and $row.Action -ne $script:PendMark -and (Test-RelUnder $row.DstDir $script:Cfg.ReviewFolder)) { $s.Review++ }
         if ($row.Rec.status -eq 'dsp') { $s.Dsp++ }
         if ($row.Rec.status -eq 'protected') { $s.Protected++ }
         if ($row.Rec.status -eq 'locked') { $s.Locked++ }
@@ -6630,6 +6695,7 @@ function Save-Plan($rows) {
         }
         if ($row.Unit) { $o.unitSrc = $row.Unit.Folder }
         if ($row.ContainsKey('UnitDst')) { $o.unitDst = $row.UnitDst }
+        if ($row.ContainsKey('PendAction')) { $o.pending = $row.PendAction }
         Add-JsonValue $sbp $o
         [void]$sbp.Append("`n")
     }
@@ -6646,7 +6712,7 @@ function Save-Plan($rows) {
         if ($an -and (Get-Str $an 'method') -ne 'не анализировался') { $conf = [double](Get-Val $an 'confidence' 0) }
         $dstDir = $row.DstDir; $dstName = $row.DstName
         if ($row.Action -eq 'нет') { $dstDir = ''; $dstName = '' }
-        [void]$table.Add(@($n, $rec.id, (Get-RelParent $rec.rel), $rec.name, $dstDir, $dstName, $row.Action, (Get-Str $an 'doc_type'), (Get-Str $an 'description'), $conf, (Get-Str $an 'method'), $row.Note))
+        [void]$table.Add(@($n, $rec.id, (Get-RelParent $rec.rel), $rec.name, $dstDir, $dstName, $row.Action, (Get-Str $an 'doc_type'), (Get-Str $an 'description'), $conf, (Get-Str $an 'method'), $row.Note, ''))
     }
     $folders = New-Object System.Collections.ArrayList
     [void]$folders.Add(@('Папки структуры. В столбце «Папка назначения» можно указывать только их. Вместо слов в фигурных скобках пишите своё значение, например: Договоры\2025', 'Что попадает'))
@@ -6659,7 +6725,7 @@ function Save-Plan($rows) {
     [void]$skip.Add(@('Папка', 'Почему не разбирается'))
     foreach ($s in $script:Scan.Skipped) { [void]$skip.Add(@($s.Rel, $s.Reason)) }
     $sheets = @(
-        @{ Name = 'План'; Rows = $table.ToArray(); Widths = @(6, 14, 34, 44, 44, 50, 26, 20, 60, 12, 16, 50); Wrap = @(8, 11) },
+        @{ Name = 'План'; Rows = $table.ToArray(); Widths = @(6, 14, 34, 44, 44, 50, 26, 20, 60, 12, 16, 50, 16); Wrap = @(8, 11) },
         @{ Name = 'Папки'; Rows = $folders.ToArray(); Widths = @(80, 110); Wrap = @(1) },
         @{ Name = 'Пропущено'; Rows = $skip.ToArray(); Widths = @(70, 70); Wrap = @() }
     )
@@ -6810,15 +6876,15 @@ function Read-Plan {
         catch { throw ('Файл плана «' + $script:FileNames.PlanXlsx + '» не читается: ' + (Get-ErrText $_) + '. Закройте его в Excel и повторите.') }
     }
 
-    $edited = 0
+    $edited = 0; $confirmed = 0
     $rejected = New-Object System.Collections.ArrayList
     if ($table -and $table.Count -gt 1) {
         # Столбцы ищутся по заголовкам, поэтому их можно переставлять
-        $colId = ''; $colDir = ''; $colName = ''; $colSrc = ''
+        $colId = ''; $colDir = ''; $colName = ''; $colSrc = ''; $colOk = ''
         $head = $table[0]
         foreach ($k in @($head.Keys)) {
             $t = ([string]$head[$k]).Trim()
-            if ($t -eq 'Код') { $colId = $k } elseif ($t -eq 'Папка назначения') { $colDir = $k } elseif ($t -eq 'Новое имя') { $colName = $k } elseif ($t -eq 'Исходное имя') { $colSrc = $k }
+            if ($t -eq 'Код') { $colId = $k } elseif ($t -eq 'Папка назначения') { $colDir = $k } elseif ($t -eq 'Новое имя') { $colName = $k } elseif ($t -eq 'Исходное имя') { $colSrc = $k } elseif ($t -eq 'Подтверждаю') { $colOk = $k }
         }
         if (-not $colId -or -not $colDir -or -not $colName) { throw "В файле плана «$source» не найдены столбцы «Код», «Папка назначения» и «Новое имя»." }
         for ($i = 1; $i -lt $table.Count; $i++) {
@@ -6837,7 +6903,13 @@ function Read-Plan {
             $newName = ''; if ($t.ContainsKey($colName)) { $newName = ([string]$t[$colName]).Trim() }
             $oldDir = [string]$r.dstDir; $oldName = [string]$r.dstName
             if ($r.action -eq 'нет') { $oldDir = ''; $oldName = '' }
-            if ($newDir -eq $oldDir -and $newName -eq $oldName) { continue }
+            if ($newDir -eq $oldDir -and $newName -eq $oldName) {
+                # Строка, которая ждёт подтверждения: отметка «да» в столбце «Подтверждаю» разрешает перемещение
+                if ($r.action -eq $script:PendMark -and $colOk -and $t.ContainsKey($colOk) -and (Test-PlanYes ([string]$t[$colOk])) -and $r.ContainsKey('pending') -and $r.pending) {
+                    $r.action = [string]$r.pending; $confirmed++
+                }
+                continue
+            }
             if ($r.kind -eq 'unit' -or $r.kind -eq 'attached' -or $r.kind -eq 'page') {
                 [void]$rejected.Add("строка $($i + 1): «$(Get-RelName ([string]$r.src))» переносится вместе с другими файлами, правка не применена")
                 continue
@@ -6887,7 +6959,8 @@ function Read-Plan {
             $edited++
         }
     }
-    return @{ Rows = $rows; Edited = $edited; Rejected = $rejected.ToArray(); Source = $source; Created = [string]$plan.created }
+    $waiting = @($rows | Where-Object { $_.action -eq $script:PendMark }).Count
+    return @{ Rows = $rows; Edited = $edited; Confirmed = $confirmed; Waiting = $waiting; Rejected = $rejected.ToArray(); Source = $source; Created = [string]$plan.created }
 }
 
 # =====================================================================
@@ -7002,7 +7075,7 @@ function Remove-EmptyDirs {
 function Invoke-Apply($rows) {
     # Выполняет план. Возвращает @{ Moved; Renamed; Errors (список строк); Dirs; Removed }
     $res = @{ Moved = 0; Renamed = 0; Skipped = 0; Errors = (New-Object System.Collections.ArrayList); Dirs = 0; Removed = 0 }
-    $todo = @($rows | Where-Object { $_.action -ne 'нет' })
+    $todo = @($rows | Where-Object { $_.action -ne 'нет' -and $_.action -ne $script:PendMark })
 
     # --- Папки
     $dirs = New-Object System.Collections.ArrayList
@@ -7533,7 +7606,11 @@ function Invoke-PlanStage {
     Say ("  В папку «{0}»: {1}. Документы ДСП (не трогаются): {2}. С паролем: {3}. Заняты другой программой: {4}." -f $script:Cfg.ReviewFolder, $st.Review, $st.Dsp, $st.Protected, $st.Locked)
     if ($script:Map.Active) {
         $ms = $script:Map.Stats
-        Say ("  По карте раскладки: получили папку - {0} (из них с пометкой «проверить» - {1}), отложены и остаются на месте - {2}, нет в карте - {3}." -f $ms.Move, $ms.Check, $ms.Hold, $ms.Absent)
+        Say ("  По карте раскладки: получили папку - {0}, отложены и остаются на месте - {1}, нет в карте - {2}." -f $ms.Move, $ms.Hold, $ms.Absent)
+        if ($st.Pending -gt 0) {
+            Say ("  Ждут вашего подтверждения: {0}. Эти файлы показаны в плане с предлагаемой папкой, но не перемещаются." -f $st.Pending)
+            Say '  Чтобы разрешить перемещение, в файле «План разбора.xlsx» в столбце «Подтверждаю» напишите «да» в нужных строках и сохраните файл.'
+        }
     }
     Say ('  Посмотреть план:  ' + (Get-ServicePath 'PlanHtml'))
     Say ('  Исправить план в Excel:  ' + (Get-ServicePath 'PlanXlsx'))
@@ -7545,10 +7622,12 @@ function Invoke-ApplyStage {
     # Шаги 4-5: подтверждение и выполнение
     Read-PlacementMap
     $plan = Read-Plan
-    $todo = @($plan.Rows | Where-Object { $_.action -ne 'нет' })
+    $todo = @($plan.Rows | Where-Object { $_.action -ne 'нет' -and $_.action -ne $script:PendMark })
     Say ''
     Say ("План от {0}: операций {1}." -f $plan.Created, $todo.Count)
     if ($plan.Edited -gt 0) { Say ("  Учтено ваших правок из файла «{0}»: {1}." -f $plan.Source, $plan.Edited) }
+    if ($plan.Confirmed -gt 0) { Say ("  Подтверждено вами в столбце «Подтверждаю»: {0}." -f $plan.Confirmed) }
+    if ($plan.Waiting -gt 0) { Say ("  Ждут подтверждения и сейчас не перемещаются: {0}." -f $plan.Waiting) }
     foreach ($r in $plan.Rejected) { Warn $r }
     if ($todo.Count -eq 0) { Say 'В плане нет операций, применять нечего.'; return $false }
     if (-not (Ask-YesNo ("Применить план: переместить и переименовать файлов - {0}?" -f $todo.Count) $true)) {
@@ -7559,11 +7638,12 @@ function Invoke-ApplyStage {
     $res = Invoke-Apply $plan.Rows
     try { [IO.File]::Move((Get-ServicePath 'PlanJson'), ([IO.Path]::Combine($script:ServiceDir, ('plan-' + $script:RunId + '-выполнен.jsonl')))) } catch { }
     $script:LastApply = $res
-    $review = @($plan.Rows | Where-Object { $_.action -ne 'нет' -and (Test-RelUnder ([string]$_.dstDir) $script:Cfg.ReviewFolder) }).Count
+    $review = @($plan.Rows | Where-Object { $_.action -ne 'нет' -and $_.action -ne $script:PendMark -and (Test-RelUnder ([string]$_.dstDir) $script:Cfg.ReviewFolder) }).Count
     Say ''
     Say 'ОТЧЁТ' 'Green'
     Say ("  Перемещено: {0}. Только переименовано: {1}. Создано папок: {2}. Удалено пустых папок: {3}." -f $res.Moved, $res.Renamed, $res.Dirs, $res.Removed)
     Say ("  В папке «{0}»: {1}. Не выполнено операций: {2}." -f $script:Cfg.ReviewFolder, $review, $res.Errors.Count)
+    if ($plan.Waiting -gt 0) { Say ("  Ждут вашего подтверждения и остались на месте: {0}. Составьте план заново (режим 1), отметьте нужные строки словом «да» в столбце «Подтверждаю» и примените план (режим 2)." -f $plan.Waiting) }
     # Пропущенные файлы: всё, что по плану осталось на месте
     $skip = @{ All = 0; Placed = 0; Dsp = 0; Locked = 0; Other = 0 }
     foreach ($r in $plan.Rows) {

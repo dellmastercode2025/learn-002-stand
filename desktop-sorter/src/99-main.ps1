@@ -95,7 +95,11 @@ function Invoke-PlanStage {
     Say ("  В папку «{0}»: {1}. Документы ДСП (не трогаются): {2}. С паролем: {3}. Заняты другой программой: {4}." -f $script:Cfg.ReviewFolder, $st.Review, $st.Dsp, $st.Protected, $st.Locked)
     if ($script:Map.Active) {
         $ms = $script:Map.Stats
-        Say ("  По карте раскладки: получили папку - {0} (из них с пометкой «проверить» - {1}), отложены и остаются на месте - {2}, нет в карте - {3}." -f $ms.Move, $ms.Check, $ms.Hold, $ms.Absent)
+        Say ("  По карте раскладки: получили папку - {0}, отложены и остаются на месте - {1}, нет в карте - {2}." -f $ms.Move, $ms.Hold, $ms.Absent)
+        if ($st.Pending -gt 0) {
+            Say ("  Ждут вашего подтверждения: {0}. Эти файлы показаны в плане с предлагаемой папкой, но не перемещаются." -f $st.Pending)
+            Say '  Чтобы разрешить перемещение, в файле «План разбора.xlsx» в столбце «Подтверждаю» напишите «да» в нужных строках и сохраните файл.'
+        }
     }
     Say ('  Посмотреть план:  ' + (Get-ServicePath 'PlanHtml'))
     Say ('  Исправить план в Excel:  ' + (Get-ServicePath 'PlanXlsx'))
@@ -107,10 +111,12 @@ function Invoke-ApplyStage {
     # Шаги 4-5: подтверждение и выполнение
     Read-PlacementMap
     $plan = Read-Plan
-    $todo = @($plan.Rows | Where-Object { $_.action -ne 'нет' })
+    $todo = @($plan.Rows | Where-Object { $_.action -ne 'нет' -and $_.action -ne $script:PendMark })
     Say ''
     Say ("План от {0}: операций {1}." -f $plan.Created, $todo.Count)
     if ($plan.Edited -gt 0) { Say ("  Учтено ваших правок из файла «{0}»: {1}." -f $plan.Source, $plan.Edited) }
+    if ($plan.Confirmed -gt 0) { Say ("  Подтверждено вами в столбце «Подтверждаю»: {0}." -f $plan.Confirmed) }
+    if ($plan.Waiting -gt 0) { Say ("  Ждут подтверждения и сейчас не перемещаются: {0}." -f $plan.Waiting) }
     foreach ($r in $plan.Rejected) { Warn $r }
     if ($todo.Count -eq 0) { Say 'В плане нет операций, применять нечего.'; return $false }
     if (-not (Ask-YesNo ("Применить план: переместить и переименовать файлов - {0}?" -f $todo.Count) $true)) {
@@ -121,11 +127,12 @@ function Invoke-ApplyStage {
     $res = Invoke-Apply $plan.Rows
     try { [IO.File]::Move((Get-ServicePath 'PlanJson'), ([IO.Path]::Combine($script:ServiceDir, ('plan-' + $script:RunId + '-выполнен.jsonl')))) } catch { }
     $script:LastApply = $res
-    $review = @($plan.Rows | Where-Object { $_.action -ne 'нет' -and (Test-RelUnder ([string]$_.dstDir) $script:Cfg.ReviewFolder) }).Count
+    $review = @($plan.Rows | Where-Object { $_.action -ne 'нет' -and $_.action -ne $script:PendMark -and (Test-RelUnder ([string]$_.dstDir) $script:Cfg.ReviewFolder) }).Count
     Say ''
     Say 'ОТЧЁТ' 'Green'
     Say ("  Перемещено: {0}. Только переименовано: {1}. Создано папок: {2}. Удалено пустых папок: {3}." -f $res.Moved, $res.Renamed, $res.Dirs, $res.Removed)
     Say ("  В папке «{0}»: {1}. Не выполнено операций: {2}." -f $script:Cfg.ReviewFolder, $review, $res.Errors.Count)
+    if ($plan.Waiting -gt 0) { Say ("  Ждут вашего подтверждения и остались на месте: {0}. Составьте план заново (режим 1), отметьте нужные строки словом «да» в столбце «Подтверждаю» и примените план (режим 2)." -f $plan.Waiting) }
     # Пропущенные файлы: всё, что по плану осталось на месте
     $skip = @{ All = 0; Placed = 0; Dsp = 0; Locked = 0; Other = 0 }
     foreach ($r in $plan.Rows) {
