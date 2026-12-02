@@ -28,7 +28,7 @@ function Get-ProviderName {
     if ($script:Api.Provider -eq 'gemini') { return 'Gemini' }
     return 'Claude'
 }
-function Test-AiMethod([string]$method) { return ($method -eq 'Claude' -or $method -eq 'Gemini') }
+function Test-AiMethod([string]$method) { return ($method -match '^(Claude|Gemini)') }
 
 # ---------------------------------------------------------------------
 #  Ключ API: переменная среды или зашифрованный файл рядом с программой

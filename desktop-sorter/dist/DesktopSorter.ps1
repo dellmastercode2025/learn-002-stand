@@ -251,11 +251,13 @@ function Get-FileSha256([string]$path) {
         if ($fs) { $fs.Dispose() }
     }
 }
+$script:LongPathsOff = $false
 function Get-IoPath([string]$path) {
     # Путь для обращения к файлу. Обычный путь Windows ограничен 260 знаками; длинный путь
     # открывается в особой записи: \\?\C:\... для диска и \\?\UNC\сервер\папка\... для сети.
     # В журналы и базу всегда пишется обычный путь.
     if (-not $script:IsWin -or -not $path -or $path.Length -lt 248 -or $path.StartsWith('\\?\')) { return $path }
+    if ($script:LongPathsOff) { return $path }
     if ($path.StartsWith('\\')) { return ('\\?\UNC\' + $path.Substring(2)) }
     return ('\\?\' + $path)
 }
@@ -565,6 +567,8 @@ $script:Defaults = @{
     'НаРазборПоГодамИТемам'              = 'да'
     'ПересматриватьТемыНаРазбор'         = 'да'
     'ПовторнаяПроверкаНаРазбор'          = 'да'
+    'ПовторнуюПроверкуДелает'            = 'claude'
+    'ЧитатьФайлыСДлиннымПутём'           = 'да'
     'ПапкаДляАрхивов'                    = 'ZIP-архивы'
     'ПапкиСПочтойНеРазбирать'            = 'да'
     'НазыватьПапкиСПочтойПоСодержимому'  = 'да'
@@ -711,6 +715,9 @@ function Initialize-Config([string]$path) {
         }
     }
     $script:Cfg.SecondFolders = $second.ToArray()
+    $script:LongPathsOff = -not (Get-OptBool 'ЧитатьФайлыСДлиннымПутём')
+    $who = (Get-Opt 'ПовторнуюПроверкуДелает').Trim().ToLowerInvariant()
+    if ($who -ne 'claude' -and $who -ne 'gemini и claude') { throw 'Файл настроек: «ПовторнуюПроверкуДелает» должно быть «claude» или «gemini и claude».' }
 
     # Особые папки
     $script:Cfg.ReviewFolder    = ConvertTo-SafeName (Get-Opt 'ПапкаНаРазбор')
@@ -830,7 +837,7 @@ function Initialize-Config([string]$path) {
                      'МаксДлинаПути', 'МаксДлинаНазвания', 'МаксДлинаПапкиВНД')) { [void](Get-OptInt $n) }
     $thr = Get-OptNum 'ПорогУверенности'
     if ($thr -lt 0 -or $thr -gt 1) { throw 'Файл настроек: «ПорогУверенности» должен быть от 0 до 1.' }
-    foreach ($n in @('ПересчитыватьХешВсегда', 'СоздаватьВсюСтруктуру', 'РазбиратьНовыеФайлыВнутриСтруктуры', 'ОткрыватьПланПослеФормирования', 'НазыватьВсеФайлыПоСодержимому', 'НаРазборПоГодамИТемам', 'ПересматриватьТемыНаРазбор', 'ПапкиСПочтойНеРазбирать', 'НазыватьПапкиСПочтойПоСодержимому', 'ПовторнаяПроверкаНаРазбор')) { [void](Get-OptBool $n) }
+    foreach ($n in @('ПересчитыватьХешВсегда', 'СоздаватьВсюСтруктуру', 'РазбиратьНовыеФайлыВнутриСтруктуры', 'ОткрыватьПланПослеФормирования', 'НазыватьВсеФайлыПоСодержимому', 'НаРазборПоГодамИТемам', 'ПересматриватьТемыНаРазбор', 'ПапкиСПочтойНеРазбирать', 'НазыватьПапкиСПочтойПоСодержимому', 'ПовторнаяПроверкаНаРазбор', 'ЧитатьФайлыСДлиннымПутём')) { [void](Get-OptBool $n) }
     $mode = (Get-Opt 'РежимPDF').ToLowerInvariant()
     if ($mode -ne 'первая страница' -and $mode -ne 'целиком') { throw 'Файл настроек: «РежимPDF» должен быть «первая страница» или «целиком».' }
     $scan = (Get-Opt 'ЕслиСканНеПроверен').ToLowerInvariant()
@@ -3207,7 +3214,7 @@ function Get-ProviderName {
     if ($script:Api.Provider -eq 'gemini') { return 'Gemini' }
     return 'Claude'
 }
-function Test-AiMethod([string]$method) { return ($method -eq 'Claude' -or $method -eq 'Gemini') }
+function Test-AiMethod([string]$method) { return ($method -match '^(Claude|Gemini)') }
 
 # ---------------------------------------------------------------------
 #  Ключ API: переменная среды или зашифрованный файл рядом с программой
@@ -4682,16 +4689,24 @@ function Invoke-SecondPass {
     if (-not $script:Api.Key) { $script:Api.Key = Read-ApiKey }
     # Если новых файлов для первой проверки не было, ключ Gemini в этом запуске ещё не читался
     if (-not $script:Api.BackupKey) { $script:Api.BackupKey = (Read-BackupKey).Key }
+    $solo = ((Get-Opt 'ПовторнуюПроверкуДелает').Trim().ToLowerInvariant() -eq 'claude')
+    $thr = Get-OptNum 'ПорогУверенности'
     $haveC = [bool]$script:Api.Key -and -not $script:Api.Down.ContainsKey('claude')
     $haveG = [bool]$script:Api.BackupKey -and -not $script:Api.Down.ContainsKey('gemini')
-    if (-not $haveC -or -not $haveG) {
-        Say '  Повторная проверка «На разбор» пропущена: для неё нужны оба сервиса, Claude и Gemini.'
+    if (-not $haveC) { Say '  Повторная проверка «На разбор» пропущена: Claude недоступен.'; return }
+    if (-not $solo -and -not $haveG) {
+        Say '  Повторная проверка «На разбор» пропущена: в настройках выбраны обе модели, а Gemini недоступен.'
         return
     }
     Say ''
-    Say ("Шаг 3а. Повторная проверка файлов, которые идут в «{0}»: {1}." -f $script:Cfg.ReviewFolder, $list.Count)
-    Say '  Каждый файл читается подробнее. Сначала мнение даёт Gemini, затем Claude, при споре Gemini отвечает ещё раз.'
-    Say ("  Это от двух до трёх запросов на файл, всего не больше {0}." -f ($list.Count * 3))
+    Say ("Шаг 3а. Повторная проверка файлов, которые идут в «{0}»: {1}. Остальные файлы не затрагиваются." -f $script:Cfg.ReviewFolder, $list.Count)
+    if ($solo) {
+        Say '  Каждый файл читается подробнее, решение принимает Claude.'
+        Say ("  Это один запрос на файл, всего не больше {0}." -f $list.Count)
+    } else {
+        Say '  Каждый файл читается подробнее. Сначала мнение даёт Gemini, затем Claude, при споре Gemini отвечает ещё раз.'
+        Say ("  Это от двух до трёх запросов на файл, всего не больше {0}." -f ($list.Count * 3))
+    }
     if (-not (Ask-YesNo 'Выполнить повторную проверку?')) { Say '  Повторная проверка пропущена.'; return }
 
     $extra = Get-ExtraFolders
@@ -4712,7 +4727,7 @@ function Invoke-SecondPass {
     $fleet = @($script:Cfg.Fleet | ForEach-Object { ($_.Names -join ', ') + ' (ИМО ' + $_.Imo + ')' }) -join '; '
     $system = @"
 ПОВТОРНАЯ ПРОВЕРКА. Ты помогаешь разложить файлы рабочего стола сотрудника службы управления рисками $(Get-Opt 'Организация').
-Этот файл при первой, быстрой проверке не удалось уверенно отнести ни к одной папке. Сейчас проверка тщательная: тебе дано больше содержимого файла. Файл проверяют две независимые модели, которые видят доводы друг друга; файл будет переложен, только если обе сойдутся на одной папке.
+Этот файл при первой, быстрой проверке не удалось уверенно отнести ни к одной папке. Сейчас проверка тщательная: тебе дано больше содержимого файла. $(if ($solo) { 'Файл будет переложен, только если ты уверен в выборе папки; при сомнении честно ставь низкую уверенность.' } else { 'Файл проверяют две независимые модели, которые видят доводы друг друга; файл будет переложен, только если обе сойдутся на одной папке.' })
 
 КАК ПРОВЕРЯТЬ
 1. Прочитай всё переданное содержимое, а не только заголовок: шапку, адресата, отправителя, предмет, упомянутые суда, контрагентов, номера и даты, подписи.
@@ -4787,21 +4802,26 @@ reason - одним-двумя предложениями, почему выбр
                 } catch { Write-Log "  повторная проверка $($rec.rel): $(Get-ErrText $_)" }
             }
             Show-Status ("  Повторная проверка: {0} из {1}" -f $n, $list.Count)
-            # Первое мнение: Gemini
-            foreach ($it in $items) { try { $it.Net = Start-SecondRequest 'gemini' $system $it.Content $it.Text $choices } catch { $it.Net = $null } }
-            foreach ($it in $items) { $it.G = Complete-SecondRequest 'gemini' $it.Net $choices }
-            # Второе мнение: Claude видит мнение Gemini
+            # Первое мнение: Gemini (если проверяют обе модели)
+            if (-not $solo) {
+                foreach ($it in $items) { try { $it.Net = Start-SecondRequest 'gemini' $system $it.Content $it.Text $choices } catch { $it.Net = $null } }
+                foreach ($it in $items) { $it.G = Complete-SecondRequest 'gemini' $it.Net $choices }
+            }
+            # Мнение Claude; при проверке двумя моделями он видит мнение Gemini
             foreach ($it in $items) {
                 $it.Net = $null
-                if (-not $it.G) { continue }
-                $t = $it.Text + "`nМНЕНИЕ ДРУГОЙ МОДЕЛИ`n" + (Format-Opinion 'Gemini' $it.G) + "`nПроверь это мнение и дай своё."
+                $t = $it.Text
+                if (-not $solo) {
+                    if (-not $it.G) { continue }
+                    $t += "`nМНЕНИЕ ДРУГОЙ МОДЕЛИ`n" + (Format-Opinion 'Gemini' $it.G) + "`nПроверь это мнение и дай своё."
+                }
                 try { $it.Net = Start-SecondRequest 'claude' $system $it.Content $t $choices } catch { }
             }
             foreach ($it in $items) { if ($it.Net) { $it.C = Complete-SecondRequest 'claude' $it.Net $choices } }
             # Спор: Gemini видит доводы Claude и отвечает окончательно
             foreach ($it in $items) {
                 $it.Net = $null
-                if (-not $it.G -or -not $it.C -or (Get-OpinionKey $it.G) -eq (Get-OpinionKey $it.C)) { continue }
+                if ($solo -or -not $it.G -or -not $it.C -or (Get-OpinionKey $it.G) -eq (Get-OpinionKey $it.C)) { continue }
                 $t = $it.Text + "`nТВОЁ ПЕРВОЕ МНЕНИЕ`n" + (Format-Opinion 'Ты' $it.G) + "`nМНЕНИЕ ДРУГОЙ МОДЕЛИ`n" + (Format-Opinion 'Claude' $it.C) + "`nРеши окончательно: если Claude прав, выбери его папку буква в букву; если нет, оставь своё."
                 try { $it.Net = Start-SecondRequest 'gemini' $system $it.Content $t $choices } catch { }
             }
@@ -4809,7 +4829,7 @@ reason - одним-двумя предложениями, почему выбр
 
             foreach ($it in $items) {
                 $rec = $it.Rec
-                if (-not $it.G -or -not $it.C) {
+                if (-not $it.C -or (-not $solo -and -not $it.G)) {
                     # Сервис не ответил или отказался: ещё одна попытка при следующем запуске, потом файл остаётся на разбор
                     $tries = 1 + [int](Get-Val $rec.an 'secondTries' 0)
                     $rec.an.secondTries = $tries
@@ -4817,13 +4837,21 @@ reason - одним-двумя предложениями, почему выбр
                     continue
                 }
                 $final = $null
-                if ((Get-OpinionKey $it.G) -eq (Get-OpinionKey $it.C)) { $final = $it.C }
+                if ($solo) {
+                    $cc = 0.0; try { $cc = [double](Get-Val $it.C 'confidence' 0) } catch { }
+                    if ($cc -gt 1 -and $cc -le 100) { $cc = $cc / 100 }
+                    # Новая папка по решению одной модели создаётся только при высокой уверенности
+                    $need = $thr; if ($it.C.folder -eq $script:NewFolderMark) { $need = [Math]::Max($thr, 0.8) }
+                    if ($cc -ge $need) { $final = $it.C }
+                }
+                elseif ((Get-OpinionKey $it.G) -eq (Get-OpinionKey $it.C)) { $final = $it.C }
                 elseif ($it.G2 -and (Get-OpinionKey $it.G2) -eq (Get-OpinionKey $it.C)) { $final = $it.C }
                 $rec.an.second = $fp2
                 if (-not $final -or $final.folder -eq $script:Cfg.ReviewFolder) {
                     $kept++
-                    $why = 'модели сошлись: оставить на ручной разбор'
-                    if (-not $final) { $why = 'модели не сошлись. ' + (Format-Opinion 'Gemini' $it.G) + ' ' + (Format-Opinion 'Claude' $it.C) }
+                    $why = 'оставить на ручной разбор. ' + (Get-Str $it.C 'reason')
+                    if (-not $final -and $solo) { $why = 'Claude не уверен. ' + (Format-Opinion 'Claude' $it.C) }
+                    elseif (-not $final) { $why = 'модели не сошлись. ' + (Format-Opinion 'Gemini' $it.G) + ' ' + (Format-Opinion 'Claude' $it.C) }
                     $rec.an.note = Limit-Text ('Повторная проверка: ' + $why) 600
                     Write-Log "  повторная проверка: $($rec.rel) остаётся на разбор ($why)"
                     continue
@@ -4845,11 +4873,12 @@ reason - одним-двумя предложениями, почему выбр
                 }
                 $rec.an.confidence = [Math]::Max((Get-OptNum 'ПорогУверенности'), 0.9)
                 $rec.an.method = 'Gemini и Claude'
+                if ($solo) { $rec.an.method = 'Claude, повторная проверка' }
                 foreach ($k in @('title', 'description', 'doc_type', 'doc_date', 'vnd_name', 'insurance_kind')) { $v = Get-Str $final $k; if ($v) { $rec.an[$k] = $v } }
                 $rec.an.title = Limit-Text (ConvertTo-SafeName (Get-Str $rec.an 'title')) (Get-OptInt 'МаксДлинаНазвания')
                 if ($folder -like '*{наименование ВНД}*') { $rec.an.vnd_name = Add-VndName (Get-Str $rec.an 'vnd_name') }
                 if ($folder -like '*{вид страхования}*') { $rec.an.insurance_kind = Resolve-InsKind (Get-Str $rec.an 'insurance_kind') }
-                $rec.an.note = Limit-Text ('Повторная проверка, модели сошлись: ' + (Get-Str $final 'reason')) 400
+                $rec.an.note = Limit-Text ('Повторная проверка: ' + (Get-Str $final 'reason')) 400
                 $moved++
                 Write-Log "  повторная проверка: $($rec.rel) -> $folder"
             }

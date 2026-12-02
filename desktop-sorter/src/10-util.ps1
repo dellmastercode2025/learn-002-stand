@@ -195,11 +195,13 @@ function Get-FileSha256([string]$path) {
         if ($fs) { $fs.Dispose() }
     }
 }
+$script:LongPathsOff = $false
 function Get-IoPath([string]$path) {
     # Путь для обращения к файлу. Обычный путь Windows ограничен 260 знаками; длинный путь
     # открывается в особой записи: \\?\C:\... для диска и \\?\UNC\сервер\папка\... для сети.
     # В журналы и базу всегда пишется обычный путь.
     if (-not $script:IsWin -or -not $path -or $path.Length -lt 248 -or $path.StartsWith('\\?\')) { return $path }
+    if ($script:LongPathsOff) { return $path }
     if ($path.StartsWith('\\')) { return ('\\?\UNC\' + $path.Substring(2)) }
     return ('\\?\' + $path)
 }
