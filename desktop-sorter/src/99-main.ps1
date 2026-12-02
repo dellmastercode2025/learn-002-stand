@@ -74,6 +74,7 @@ function Invoke-PlanStage {
     Invoke-TopicReview
     Invoke-LocalTidy
     Invoke-MailFolderNaming
+    Invoke-Shelving
     Save-Db
     Say 'Шаг 4. Составление плана…'
     $rows = Build-Plan

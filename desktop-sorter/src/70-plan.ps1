@@ -286,8 +286,9 @@ function Get-ReviewDir($rec, $an) {
     return $dir
 }
 
-function Build-Plan {
-    # Возвращает список строк плана
+function Build-Plan([bool]$draft) {
+    # Возвращает список строк плана. Черновик ($draft) - только папки назначения, без имён:
+    # он нужен, чтобы найти большие папки до составления настоящего плана.
     $script:NameSeq = @{}
     $thr = Get-OptNum 'ПорогУверенности'
     $rows = New-Object System.Collections.ArrayList
@@ -366,6 +367,8 @@ function Build-Plan {
 
     Find-ConclusionGroups $rows
     Join-ImageSets $rows
+    if ($draft) { return ,($rows.ToArray()) }
+    Add-Shelves $rows
 
     # --- Папки, которые переносятся целиком
     $taken0 = @{}
