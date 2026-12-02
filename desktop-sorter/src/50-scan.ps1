@@ -253,6 +253,22 @@ function Scan-Dir([string]$full, [string]$rel, [string]$unit) {
             }
         }
         if ($proj) {
+            if ($script:Map.Active) {
+                # Проект без HTML-страницы: при раскладке по карте переносится целиком туда, куда карта отправляет его файлы
+                $pf = @($d.GetFiles() | Where-Object { ($_.Attributes -band $script:AttrHidSys) -eq 0 } | Sort-Object Name)
+                $pm = @($pf | Where-Object { $_.Name -ieq 'README.md' })
+                if ($pm.Count -eq 0) { $pm = $pf }
+                if ($pm.Count -gt 0) {
+                    $mainRel = Join-RelParts $drel $pm[0].Name
+                    [void]$script:Scan.Units.Add(@{ Kind = 'tool'; Rel = $drel; Main = $mainRel; Folder = $drel; Placed = $false; Project = $true })
+                    $before = $script:Scan.Files.Count
+                    Scan-Dir $d.FullName $drel $drel
+                    for ($k = $before; $k -lt $script:Scan.Files.Count; $k++) {
+                        if ([string]::Equals($script:Scan.Files[$k].Rel, $mainRel, [StringComparison]::OrdinalIgnoreCase)) { $script:Scan.Files[$k].UnitMain = $true }
+                    }
+                    continue
+                }
+            }
             [void]$script:Scan.Skipped.Add(@{ Rel = $drel; Reason = 'папка с проектом (внутри есть README.md, package.json или похожий служебный файл), не разбирается' }); continue
         }
         Scan-Dir $d.FullName $drel ''

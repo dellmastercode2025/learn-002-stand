@@ -208,7 +208,7 @@ function Get-ShelfGroupName($scheme, [string]$name) {
 
 function Invoke-Shelving {
     # Шаг перед составлением плана: поиск больших папок, схемы подпапок и раскладка файлов по ним
-    if (-not (Get-OptBool 'РаскладыватьБольшиеПапки')) { return }
+    if (-not (Get-OptBool 'РаскладыватьБольшиеПапки') -or $script:Map.Active) { return }
     $min = [Math]::Max(10, (Get-OptInt 'БольшаяПапкаОтФайлов'))
     $rows = Build-Plan $true
     $byBase = @{}; $baseName = @{}

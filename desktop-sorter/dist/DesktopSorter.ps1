@@ -573,6 +573,7 @@ $script:Defaults = @{
     'КартинкиИзОднойПапкиВместе'         = 'да'
     'ПапкиПроектовНеРазбирать'           = 'да'
     'РаскладыватьБольшиеПапки'           = 'да'
+    'КартаРаскладки'                     = 'Карта раскладки.csv'
     'БольшаяПапкаОтФайлов'               = '50'
     'ПорядокВБольшихПапках'              = 'год, вид'
     'ПапкиСВНД'                          = 'СТП_КМТФ, НМД КМТФ'
@@ -3080,6 +3081,22 @@ function Scan-Dir([string]$full, [string]$rel, [string]$unit) {
             }
         }
         if ($proj) {
+            if ($script:Map.Active) {
+                # Проект без HTML-страницы: при раскладке по карте переносится целиком туда, куда карта отправляет его файлы
+                $pf = @($d.GetFiles() | Where-Object { ($_.Attributes -band $script:AttrHidSys) -eq 0 } | Sort-Object Name)
+                $pm = @($pf | Where-Object { $_.Name -ieq 'README.md' })
+                if ($pm.Count -eq 0) { $pm = $pf }
+                if ($pm.Count -gt 0) {
+                    $mainRel = Join-RelParts $drel $pm[0].Name
+                    [void]$script:Scan.Units.Add(@{ Kind = 'tool'; Rel = $drel; Main = $mainRel; Folder = $drel; Placed = $false; Project = $true })
+                    $before = $script:Scan.Files.Count
+                    Scan-Dir $d.FullName $drel $drel
+                    for ($k = $before; $k -lt $script:Scan.Files.Count; $k++) {
+                        if ([string]::Equals($script:Scan.Files[$k].Rel, $mainRel, [StringComparison]::OrdinalIgnoreCase)) { $script:Scan.Files[$k].UnitMain = $true }
+                    }
+                    continue
+                }
+            }
             [void]$script:Scan.Skipped.Add(@{ Rel = $drel; Reason = 'папка с проектом (внутри есть README.md, package.json или похожий служебный файл), не разбирается' }); continue
         }
         Scan-Dir $d.FullName $drel ''
@@ -5596,7 +5613,9 @@ function Join-ImageSets($rows) {
         if ($folderName -and $folderName -notmatch '^(новая папка|new folder)[\s\d()]*$' -and $folderName -notmatch '^\d+$' -and
             -not [string]::Equals((Get-RelName $dst), $folderName, [StringComparison]::OrdinalIgnoreCase)) { $dst = Join-RelParts $dst $folderName }
         foreach ($r in $list) {
-            if (-not $r.Movable) { continue }
+            $held = ($r.ContainsKey('MapHold') -and $r.MapHold)
+            if (-not $r.Movable -and -not $held) { continue }
+            if ($held) { $r.Movable = $true; $r.MapHold = $false; $r.Note = '' }
             $r.DstDir = $dst; $r.Template = $src.Template; $r.Rec.keepName = $true
             $r.Note = (("файлы из папки «{0}» держатся вместе, имена сохранены. " -f (Get-RelName $srcDir)) + $r.Note).Trim()
         }
@@ -5628,6 +5647,7 @@ function Build-Plan([bool]$draft) {
     # Возвращает список строк плана. Черновик ($draft) - только папки назначения, без имён:
     # он нужен, чтобы найти большие папки до составления настоящего плана.
     $script:NameSeq = @{}
+    $script:Map.Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 }
     $thr = Get-OptNum 'ПорогУверенности'
     $rows = New-Object System.Collections.ArrayList
     $byRel = @{}
@@ -5644,6 +5664,8 @@ function Build-Plan([bool]$draft) {
         if ($rec.attachedTo) { $row.Kind = 'attached'; continue }
         if ($rec.status -eq 'dsp') { $row.Note = 'документ ДСП: не отправлялся, не перемещается и не переименовывается'; continue }
         if ($rec.status -eq 'locked') { $row.Note = $rec.reason; continue }
+        # Карта раскладки важнее решений модели
+        if ($script:Map.Active -and (Set-MapRow $row)) { continue }
         $an = $rec.an
         if (-not $an) { $row.Note = 'файл не проанализирован'; continue }
         $note = Get-Str $an 'note'
@@ -5706,7 +5728,7 @@ function Build-Plan([bool]$draft) {
     Find-ConclusionGroups $rows
     Join-ImageSets $rows
     if ($draft) { return ,($rows.ToArray()) }
-    Add-Shelves $rows
+    if (-not $script:Map.Active) { Add-Shelves $rows }
 
     # --- Папки, которые переносятся целиком
     $taken0 = @{}
@@ -5717,6 +5739,16 @@ function Build-Plan([bool]$draft) {
             if (-not $byRel.ContainsKey($key)) { continue }
             $row = $byRel[$key]
             $row.Kind = 'unit'; $row.Unit = $u
+            if ($script:Map.Active) {
+                $ud = Get-MapUnitDir $u
+                if ($ud) {
+                    $row.Movable = $true; $row.Template = $script:MapMark; $row.DstDir = $ud; $row.MapHold = $false
+                    $row.Note = 'папка переносится целиком, место взято из карты раскладки'
+                } elseif ($u.ContainsKey('Project') -and $u.Project) {
+                    $row.Movable = $false
+                    $row.Note = 'папка с проектом: в карте раскладки для неё нет места, оставлена как есть'
+                }
+            }
         } elseif ($u.Kind -eq 'mail') {
             # Папка с почтой: остаётся на месте, только к названию добавляется дата создания
             if (-not $u.Main) { continue }
@@ -5772,7 +5804,7 @@ function Build-Plan([bool]$draft) {
             $row.Action = 'перенос папки целиком'
             continue
         }
-        $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName
+        $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName -or ($row.ContainsKey('NoRename') -and $row.NoRename)
         $pn = Get-PlannedName $rec $row.An $noRename
         if ($noRename) {
             $res = Resolve-TargetName $row.DstDir (Get-NameNoExt $rec.name) '' (Get-ExtRaw $rec.name) $rec.rel $taken
@@ -5827,6 +5859,143 @@ function Get-ExtRaw([string]$name) {
     $i = $name.LastIndexOf('.')
     if ($i -le 0) { return '' }
     return $name.Substring($i)
+}
+
+# =====================================================================
+#  Карта раскладки: готовое решение пользователя, в какую папку положить каждый файл.
+#  Это файл «Карта раскладки.csv» рядом с программой (разделитель - точка с запятой, UTF-8):
+#     Код;Исходный путь;Папка;Действие;Проверить
+#  Код            - код файла из плана разбора;
+#  Исходный путь  - где файл лежал, когда составлялась карта (запасной способ найти файл);
+#  Папка          - куда положить, путь от рабочего стола; пусто - файл не трогается;
+#  Действие       - пояснение для строк без папки («Оставить на месте», «Определить дело»…);
+#  Проверить      - что человеку стоит проверить по этому файлу, попадает в примечание плана.
+#  Пока карта есть, она важнее решений модели: шаги с моделью, которые подбирают папки
+#  (повторная проверка, темы, порядок в больших папках), не выполняются.
+#  Документы ДСП и занятые файлы карта не затрагивает. Файлы, которые пользователь переложил сам, остаются где лежат.
+# =====================================================================
+
+$script:MapMark = 'Карта раскладки'
+$script:Map = @{ Active = $false; ById = @{}; ByRel = @{}; Count = 0; Path = ''; Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 } }
+
+function Test-MapDir([string]$dir) {
+    # Папка из карты: только путь внутри рабочего стола, из допустимых для Windows названий
+    if (-not $dir) { return $true }
+    if ($dir.Length -gt 200 -or $dir.StartsWith('\') -or $dir.Contains(':') -or $dir.Contains('/')) { return $false }
+    foreach ($s in $dir.Split('\')) {
+        if (-not $s -or $s -eq '.' -or $s -eq '..') { return $false }
+        if ($s -ne $s.Trim() -or $s.EndsWith('.')) { return $false }
+        if ($s.IndexOfAny([char[]]'<>"|?*') -ge 0) { return $false }
+        foreach ($ch in $s.ToCharArray()) { if ([int]$ch -lt 32) { return $false } }
+        if ($s -match '^(con|prn|aux|nul|com\d|lpt\d)$') { return $false }
+    }
+    return $true
+}
+
+function Read-PlacementMap {
+    # Читает карту раскладки. Нет файла - программа работает как раньше.
+    $script:Map = @{ Active = $false; ById = @{}; ByRel = @{}; Count = 0; Path = ''; Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 } }
+    $name = (Get-Opt 'КартаРаскладки').Trim()
+    if (-not $name) { return }
+    $p = $name
+    if (-not [IO.Path]::IsPathRooted($p)) { $p = [IO.Path]::Combine($script:ProgramDir, $name) }
+    if (-not [IO.File]::Exists($p)) { return }
+    $lines = $null
+    try { $lines = @(Import-Csv -LiteralPath $p -Delimiter ';' -Encoding UTF8) }
+    catch { throw ('Карта раскладки «' + $name + '» не читается: ' + (Get-ErrText $_)) }
+    if ($lines.Count -eq 0) { return }
+    $cols = @($lines[0].PSObject.Properties | ForEach-Object { $_.Name })
+    foreach ($need in @('Код', 'Папка')) {
+        if ($cols -notcontains $need) { throw ('Карта раскладки «' + $name + '»: нет колонки «' + $need + '». Нужны колонки: Код; Исходный путь; Папка; Действие; Проверить.') }
+    }
+    $hasRel = ($cols -contains 'Исходный путь'); $hasAct = ($cols -contains 'Действие'); $hasChk = ($cols -contains 'Проверить')
+    $n = 1
+    foreach ($l in $lines) {
+        $n++
+        $id = ([string]$l.'Код').Trim()
+        $dir = (([string]$l.'Папка') -replace '\s+', ' ').Trim().Trim('\')
+        if (-not (Test-MapDir $dir)) { throw ("Карта раскладки «$name», строка ${n}: папка «$dir» не подходит. Нужен путь внутри рабочего стола без знаков < > : `" / | ? * и без точки или пробела в конце названия.") }
+        $e = @{ Dir = $dir; Action = ''; Check = '' }
+        if ($hasAct) { $e.Action = ([string]$l.'Действие').Trim() }
+        if ($hasChk) { $e.Check = (([string]$l.'Проверить') -replace '\s+', ' ').Trim() }
+        if ($id) { $script:Map.ById[$id] = $e }
+        if ($hasRel) {
+            $rel = ([string]$l.'Исходный путь').Trim().Trim('\')
+            if ($rel) { $script:Map.ByRel[$rel.ToLowerInvariant()] = $e }
+        }
+        $script:Map.Count++
+    }
+    $script:Map.Active = ($script:Map.Count -gt 0)
+    $script:Map.Path = $p
+}
+
+function Get-MapEntry($rec) {
+    if (-not $script:Map.Active) { return $null }
+    if ($script:Map.ById.ContainsKey($rec.id)) { return $script:Map.ById[$rec.id] }
+    foreach ($r in @($rec.origRel, $rec.rel)) {
+        if ($r) { $k = ([string]$r).ToLowerInvariant(); if ($script:Map.ByRel.ContainsKey($k)) { return $script:Map.ByRel[$k] } }
+    }
+    return $null
+}
+
+function Set-MapRow($row) {
+    # Заполняет строку плана по карте. Возвращает $true, если строка решена картой.
+    $rec = $row.Rec
+    if ($rec.placed -and $rec.placedBy -eq 'пользователь') { return $false }     # файл переложил сам пользователь
+    if ($rec.placed -and [bool]$rec.keepName) { return $false }                  # страница комплекта, который уже перенесён целиком
+    $e = Get-MapEntry $rec
+    if (-not $e) {
+        if ($rec.placed) { return $false }
+        $row.Movable = $false
+        $row.Note = 'файла нет в карте раскладки, оставлен на месте'
+        $script:Map.Stats.Absent++
+        return $true
+    }
+    $check = ''
+    if ($e.Check) { $check = 'Проверить: ' + $e.Check }
+    if (-not $e.Dir) {
+        $row.Movable = $false
+        # Отложенный файл может уехать вместе со своим комплектом (страницы одного скана); «оставить на месте» - нет
+        if ($e.Action -notlike 'Оставить*') { $row.MapHold = $true }
+        $why = $e.Action; if (-not $why) { $why = 'папка не назначена' }
+        $row.Note = ("по карте раскладки остаётся на месте ($why). " + $check).Trim()
+        $script:Map.Stats.Hold++
+        return $true
+    }
+    $row.Movable = $true; $row.Template = $script:MapMark; $row.DstDir = $e.Dir
+    $row.Note = $check
+    # Файлы, которые по обычным правилам не переименовываются (ОСИ, HTML-инструменты, архивы), сохраняют имя и здесь:
+    # иначе перестанут работать файлы запуска и ссылки внутри инструментов
+    if ($rec.an) {
+        $old = ((Get-Str $rec.an 'folder') -replace '\\?\{.*$', '').Trim('\')
+        if ($old -and (Test-NoRenameDir $old)) { $row.NoRename = $true }
+    }
+    $script:Map.Stats.Move++
+    if ($check) { $script:Map.Stats.Check++ }
+    return $true
+}
+
+function Get-MapUnitDir($unit) {
+    # Папка, которая переносится целиком (инструмент, проект): место определяется по файлам внутри неё.
+    # Если все они идут в одну ветку, берётся общая часть путей; иначе - папка, куда идёт больше всего файлов.
+    $dirs = @{}; $all = New-Object System.Collections.ArrayList
+    foreach ($rec in $script:Db.Records.Values) {
+        if ($rec.missing -or -not $rec.unit) { continue }
+        if (-not [string]::Equals([string]$rec.unit, [string]$unit.Folder, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $e = Get-MapEntry $rec
+        if ($e -and $e.Dir) { $dirs[$e.Dir] = 1 + [int]$dirs[$e.Dir]; [void]$all.Add($e.Dir) }
+    }
+    if ($all.Count -eq 0) { return '' }
+    $parts = ([string]$all[0]).Split('\')
+    $n = $parts.Length
+    foreach ($d in $all) {
+        $p = ([string]$d).Split('\')
+        $i = 0
+        while ($i -lt $n -and $i -lt $p.Length -and [string]::Equals($parts[$i], $p[$i], [StringComparison]::OrdinalIgnoreCase)) { $i++ }
+        $n = $i
+    }
+    if ($n -ge 4) { return (($parts[0..($n - 1)]) -join '\') }
+    return (Get-MajorName $dirs)
 }
 
 # =====================================================================
@@ -6039,7 +6208,7 @@ function Get-ShelfGroupName($scheme, [string]$name) {
 
 function Invoke-Shelving {
     # Шаг перед составлением плана: поиск больших папок, схемы подпапок и раскладка файлов по ним
-    if (-not (Get-OptBool 'РаскладыватьБольшиеПапки')) { return }
+    if (-not (Get-OptBool 'РаскладыватьБольшиеПапки') -or $script:Map.Active) { return }
     $min = [Math]::Max(10, (Get-OptInt 'БольшаяПапкаОтФайлов'))
     $rows = Build-Plan $true
     $byBase = @{}; $baseName = @{}
@@ -6593,7 +6762,8 @@ function ConvertTo-StructureDir([string]$value) {
         [void]$parts.Add($t)
     }
     $dir = $parts -join '\'
-    if (-not (Test-InStructure $dir)) { return '' }
+    # При раскладке по карте папки задаёт пользователь, поэтому годится любой путь внутри рабочего стола
+    if (-not (Test-InStructure $dir) -and -not ($script:Map.Active -and (Test-MapDir $dir))) { return '' }
     return $dir
 }
 
@@ -6836,7 +7006,8 @@ function Invoke-Apply($rows) {
 
     # --- Папки
     $dirs = New-Object System.Collections.ArrayList
-    if (Get-OptBool 'СоздаватьВсюСтруктуру') { foreach ($d in (Get-StructureDirs)) { [void]$dirs.Add($d) } }
+    # При раскладке по карте прежняя структура папок не создаётся
+    if ((Get-OptBool 'СоздаватьВсюСтруктуру') -and -not $script:Map.Active) { foreach ($d in (Get-StructureDirs)) { [void]$dirs.Add($d) } }
     foreach ($r in $todo) { if ($r.dstDir) { [void]$dirs.Add([string]$r.dstDir) } }
     $res.Dirs = New-Dirs ([string[]]$dirs.ToArray())
 
@@ -7328,6 +7499,10 @@ function Invoke-PlanStage {
         Say 'Без него программа не отличит суда КМТФ от сторонних. Откройте файл «Настройки.txt», впишите суда и запустите программу снова.'
         return $false
     }
+    Read-PlacementMap
+    if ($script:Map.Active) {
+        Say ("Раскладка по вашей карте: «{0}», строк {1}." -f [IO.Path]::GetFileName($script:Map.Path), $script:Map.Count)
+    }
     Invoke-Scan
     Sync-Scan
     Save-Db
@@ -7335,11 +7510,15 @@ function Invoke-PlanStage {
     $ok = [bool](@(Invoke-Analysis)[-1])
     Save-Db
     if (-not $ok) { return $false }
-    Invoke-VndRules
-    Invoke-SecondPass
-    Invoke-LocalTidy
-    Invoke-TopicReview
-    Invoke-LocalTidy
+    if ($script:Map.Active) {
+        Say '  Папки берутся из карты раскладки. Шаги, где папку подбирает модель (повторная проверка, темы, порядок в больших папках), пропущены.'
+    } else {
+        Invoke-VndRules
+        Invoke-SecondPass
+        Invoke-LocalTidy
+        Invoke-TopicReview
+        Invoke-LocalTidy
+    }
     Invoke-MailFolderNaming
     Invoke-Shelving
     Save-Db
@@ -7352,6 +7531,10 @@ function Invoke-PlanStage {
     Say 'ПЛАН ГОТОВ' 'Green'
     Say ("  Всего файлов: {0}. Будет перемещено: {1}, только переименовано: {2}, останутся на месте: {3}." -f $st.Total, $st.Move, $st.Rename, $st.None)
     Say ("  В папку «{0}»: {1}. Документы ДСП (не трогаются): {2}. С паролем: {3}. Заняты другой программой: {4}." -f $script:Cfg.ReviewFolder, $st.Review, $st.Dsp, $st.Protected, $st.Locked)
+    if ($script:Map.Active) {
+        $ms = $script:Map.Stats
+        Say ("  По карте раскладки: получили папку - {0} (из них с пометкой «проверить» - {1}), отложены и остаются на месте - {2}, нет в карте - {3}." -f $ms.Move, $ms.Check, $ms.Hold, $ms.Absent)
+    }
     Say ('  Посмотреть план:  ' + (Get-ServicePath 'PlanHtml'))
     Say ('  Исправить план в Excel:  ' + (Get-ServicePath 'PlanXlsx'))
     Say '  Пока план не применён, ни один файл не изменён.'
@@ -7360,6 +7543,7 @@ function Invoke-PlanStage {
 
 function Invoke-ApplyStage {
     # Шаги 4-5: подтверждение и выполнение
+    Read-PlacementMap
     $plan = Read-Plan
     $todo = @($plan.Rows | Where-Object { $_.action -ne 'нет' })
     Say ''

@@ -61,6 +61,10 @@ function Invoke-PlanStage {
         Say 'Без него программа не отличит суда КМТФ от сторонних. Откройте файл «Настройки.txt», впишите суда и запустите программу снова.'
         return $false
     }
+    Read-PlacementMap
+    if ($script:Map.Active) {
+        Say ("Раскладка по вашей карте: «{0}», строк {1}." -f [IO.Path]::GetFileName($script:Map.Path), $script:Map.Count)
+    }
     Invoke-Scan
     Sync-Scan
     Save-Db
@@ -68,11 +72,15 @@ function Invoke-PlanStage {
     $ok = [bool](@(Invoke-Analysis)[-1])
     Save-Db
     if (-not $ok) { return $false }
-    Invoke-VndRules
-    Invoke-SecondPass
-    Invoke-LocalTidy
-    Invoke-TopicReview
-    Invoke-LocalTidy
+    if ($script:Map.Active) {
+        Say '  Папки берутся из карты раскладки. Шаги, где папку подбирает модель (повторная проверка, темы, порядок в больших папках), пропущены.'
+    } else {
+        Invoke-VndRules
+        Invoke-SecondPass
+        Invoke-LocalTidy
+        Invoke-TopicReview
+        Invoke-LocalTidy
+    }
     Invoke-MailFolderNaming
     Invoke-Shelving
     Save-Db
@@ -85,6 +93,10 @@ function Invoke-PlanStage {
     Say 'ПЛАН ГОТОВ' 'Green'
     Say ("  Всего файлов: {0}. Будет перемещено: {1}, только переименовано: {2}, останутся на месте: {3}." -f $st.Total, $st.Move, $st.Rename, $st.None)
     Say ("  В папку «{0}»: {1}. Документы ДСП (не трогаются): {2}. С паролем: {3}. Заняты другой программой: {4}." -f $script:Cfg.ReviewFolder, $st.Review, $st.Dsp, $st.Protected, $st.Locked)
+    if ($script:Map.Active) {
+        $ms = $script:Map.Stats
+        Say ("  По карте раскладки: получили папку - {0} (из них с пометкой «проверить» - {1}), отложены и остаются на месте - {2}, нет в карте - {3}." -f $ms.Move, $ms.Check, $ms.Hold, $ms.Absent)
+    }
     Say ('  Посмотреть план:  ' + (Get-ServicePath 'PlanHtml'))
     Say ('  Исправить план в Excel:  ' + (Get-ServicePath 'PlanXlsx'))
     Say '  Пока план не применён, ни один файл не изменён.'
@@ -93,6 +105,7 @@ function Invoke-PlanStage {
 
 function Invoke-ApplyStage {
     # Шаги 4-5: подтверждение и выполнение
+    Read-PlacementMap
     $plan = Read-Plan
     $todo = @($plan.Rows | Where-Object { $_.action -ne 'нет' })
     Say ''

@@ -258,7 +258,9 @@ function Join-ImageSets($rows) {
         if ($folderName -and $folderName -notmatch '^(новая папка|new folder)[\s\d()]*$' -and $folderName -notmatch '^\d+$' -and
             -not [string]::Equals((Get-RelName $dst), $folderName, [StringComparison]::OrdinalIgnoreCase)) { $dst = Join-RelParts $dst $folderName }
         foreach ($r in $list) {
-            if (-not $r.Movable) { continue }
+            $held = ($r.ContainsKey('MapHold') -and $r.MapHold)
+            if (-not $r.Movable -and -not $held) { continue }
+            if ($held) { $r.Movable = $true; $r.MapHold = $false; $r.Note = '' }
             $r.DstDir = $dst; $r.Template = $src.Template; $r.Rec.keepName = $true
             $r.Note = (("файлы из папки «{0}» держатся вместе, имена сохранены. " -f (Get-RelName $srcDir)) + $r.Note).Trim()
         }
@@ -290,6 +292,7 @@ function Build-Plan([bool]$draft) {
     # Возвращает список строк плана. Черновик ($draft) - только папки назначения, без имён:
     # он нужен, чтобы найти большие папки до составления настоящего плана.
     $script:NameSeq = @{}
+    $script:Map.Stats = @{ Move = 0; Hold = 0; Absent = 0; Check = 0 }
     $thr = Get-OptNum 'ПорогУверенности'
     $rows = New-Object System.Collections.ArrayList
     $byRel = @{}
@@ -306,6 +309,8 @@ function Build-Plan([bool]$draft) {
         if ($rec.attachedTo) { $row.Kind = 'attached'; continue }
         if ($rec.status -eq 'dsp') { $row.Note = 'документ ДСП: не отправлялся, не перемещается и не переименовывается'; continue }
         if ($rec.status -eq 'locked') { $row.Note = $rec.reason; continue }
+        # Карта раскладки важнее решений модели
+        if ($script:Map.Active -and (Set-MapRow $row)) { continue }
         $an = $rec.an
         if (-not $an) { $row.Note = 'файл не проанализирован'; continue }
         $note = Get-Str $an 'note'
@@ -368,7 +373,7 @@ function Build-Plan([bool]$draft) {
     Find-ConclusionGroups $rows
     Join-ImageSets $rows
     if ($draft) { return ,($rows.ToArray()) }
-    Add-Shelves $rows
+    if (-not $script:Map.Active) { Add-Shelves $rows }
 
     # --- Папки, которые переносятся целиком
     $taken0 = @{}
@@ -379,6 +384,16 @@ function Build-Plan([bool]$draft) {
             if (-not $byRel.ContainsKey($key)) { continue }
             $row = $byRel[$key]
             $row.Kind = 'unit'; $row.Unit = $u
+            if ($script:Map.Active) {
+                $ud = Get-MapUnitDir $u
+                if ($ud) {
+                    $row.Movable = $true; $row.Template = $script:MapMark; $row.DstDir = $ud; $row.MapHold = $false
+                    $row.Note = 'папка переносится целиком, место взято из карты раскладки'
+                } elseif ($u.ContainsKey('Project') -and $u.Project) {
+                    $row.Movable = $false
+                    $row.Note = 'папка с проектом: в карте раскладки для неё нет места, оставлена как есть'
+                }
+            }
         } elseif ($u.Kind -eq 'mail') {
             # Папка с почтой: остаётся на месте, только к названию добавляется дата создания
             if (-not $u.Main) { continue }
@@ -434,7 +449,7 @@ function Build-Plan([bool]$draft) {
             $row.Action = 'перенос папки целиком'
             continue
         }
-        $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName
+        $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName -or ($row.ContainsKey('NoRename') -and $row.NoRename)
         $pn = Get-PlannedName $rec $row.An $noRename
         if ($noRename) {
             $res = Resolve-TargetName $row.DstDir (Get-NameNoExt $rec.name) '' (Get-ExtRaw $rec.name) $rec.rel $taken

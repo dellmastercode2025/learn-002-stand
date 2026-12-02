@@ -114,7 +114,8 @@ function Invoke-Apply($rows) {
 
     # --- Папки
     $dirs = New-Object System.Collections.ArrayList
-    if (Get-OptBool 'СоздаватьВсюСтруктуру') { foreach ($d in (Get-StructureDirs)) { [void]$dirs.Add($d) } }
+    # При раскладке по карте прежняя структура папок не создаётся
+    if ((Get-OptBool 'СоздаватьВсюСтруктуру') -and -not $script:Map.Active) { foreach ($d in (Get-StructureDirs)) { [void]$dirs.Add($d) } }
     foreach ($r in $todo) { if ($r.dstDir) { [void]$dirs.Add([string]$r.dstDir) } }
     $res.Dirs = New-Dirs ([string[]]$dirs.ToArray())
 

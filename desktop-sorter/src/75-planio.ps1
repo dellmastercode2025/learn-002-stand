@@ -360,7 +360,8 @@ function ConvertTo-StructureDir([string]$value) {
         [void]$parts.Add($t)
     }
     $dir = $parts -join '\'
-    if (-not (Test-InStructure $dir)) { return '' }
+    # При раскладке по карте папки задаёт пользователь, поэтому годится любой путь внутри рабочего стола
+    if (-not (Test-InStructure $dir) -and -not ($script:Map.Active -and (Test-MapDir $dir))) { return '' }
     return $dir
 }
 
