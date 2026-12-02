@@ -186,7 +186,7 @@ function Get-FileSha256([string]$path) {
     $fs = $null
     $sha = $null
     try {
-        $fs = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 1048576)
+        $fs = New-Object IO.FileStream((Get-IoPath $path), [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 1048576)
         $sha = [Security.Cryptography.SHA256]::Create()
         $h = $sha.ComputeHash($fs)
         return ([BitConverter]::ToString($h).Replace('-', '').ToLowerInvariant())
@@ -195,6 +195,15 @@ function Get-FileSha256([string]$path) {
         if ($fs) { $fs.Dispose() }
     }
 }
+function Get-IoPath([string]$path) {
+    # Путь для обращения к файлу. Обычный путь Windows ограничен 260 знаками; длинный путь
+    # открывается в особой записи: \\?\C:\... для диска и \\?\UNC\сервер\папка\... для сети.
+    # В журналы и базу всегда пишется обычный путь.
+    if (-not $script:IsWin -or -not $path -or $path.Length -lt 248 -or $path.StartsWith('\\?\')) { return $path }
+    if ($path.StartsWith('\\')) { return ('\\?\UNC\' + $path.Substring(2)) }
+    return ('\\?\' + $path)
+}
+
 function Get-TextSha256([string]$text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {

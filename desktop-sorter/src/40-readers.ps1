@@ -25,7 +25,7 @@ function Initialize-Readers {
 }
 
 function Open-ReadStream([string]$path) {
-    return (New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 65536))
+    return (New-Object IO.FileStream((Get-IoPath $path), [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 65536))
 }
 
 function Test-FileBusy($err) {
@@ -851,7 +851,7 @@ function Read-RtfText([string]$path, [long]$size, [int]$max) {
         try {
             Add-Type -AssemblyName System.Windows.Forms
             $rtb = New-Object System.Windows.Forms.RichTextBox
-            $rtb.LoadFile($path, [System.Windows.Forms.RichTextBoxStreamType]::RichText)
+            $rtb.LoadFile((Get-IoPath $path), [System.Windows.Forms.RichTextBoxStreamType]::RichText)
             $t = $rtb.Text
             if ($t -and $t.Trim()) { return (Format-Extract $t $max) }
         } catch { Write-Log ('RichTextBox не прочитал RTF, читаю запасным способом: ' + (Get-ErrText $_)) }

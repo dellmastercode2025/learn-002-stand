@@ -271,7 +271,7 @@ function Read-ScanContent([string]$path, [string]$ext, [long]$size) {
         $limit = [long](Get-OptInt 'МаксРазмерИзображения_МБ') * 1048576
         if ($size -gt $limit) { $res.State = 'meta'; $res.Note = 'изображение больше порога из настроек'; return $res }
         try {
-            $bytes = [IO.File]::ReadAllBytes($path)
+            $bytes = [IO.File]::ReadAllBytes((Get-IoPath $path))
             $png = (ConvertTo-ScaledImage $bytes $ocrEdge 'png').Bytes
         } catch {
             $res.Note = 'изображение не удалось прочитать: ' + (Get-ErrText $_)
@@ -292,7 +292,7 @@ function Read-ScanContent([string]$path, [string]$ext, [long]$size) {
     $pdfMode = (Get-Opt 'РежимPDF').ToLowerInvariant()
     if ($isPdf -and $pdfMode -eq 'целиком') {
         $limit = [long](Get-OptInt 'МаксРазмерPDF_МБ') * 1048576
-        if ($size -le $limit) { $res.PdfBytes = [IO.File]::ReadAllBytes($path) }
+        if ($size -le $limit) { $res.PdfBytes = [IO.File]::ReadAllBytes((Get-IoPath $path)) }
         else { $res.Note = (($res.Note + ' PDF больше порога, отправляется только имя').Trim()) }
     } else {
         try { $res.Image = (ConvertTo-ScaledImage $png $sendEdge 'jpeg').Bytes }

@@ -242,7 +242,7 @@ function Get-FileSha256([string]$path) {
     $fs = $null
     $sha = $null
     try {
-        $fs = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 1048576)
+        $fs = New-Object IO.FileStream((Get-IoPath $path), [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 1048576)
         $sha = [Security.Cryptography.SHA256]::Create()
         $h = $sha.ComputeHash($fs)
         return ([BitConverter]::ToString($h).Replace('-', '').ToLowerInvariant())
@@ -251,6 +251,15 @@ function Get-FileSha256([string]$path) {
         if ($fs) { $fs.Dispose() }
     }
 }
+function Get-IoPath([string]$path) {
+    # Путь для обращения к файлу. Обычный путь Windows ограничен 260 знаками; длинный путь
+    # открывается в особой записи: \\?\C:\... для диска и \\?\UNC\сервер\папка\... для сети.
+    # В журналы и базу всегда пишется обычный путь.
+    if (-not $script:IsWin -or -not $path -or $path.Length -lt 248 -or $path.StartsWith('\\?\')) { return $path }
+    if ($path.StartsWith('\\')) { return ('\\?\UNC\' + $path.Substring(2)) }
+    return ('\\?\' + $path)
+}
+
 function Get-TextSha256([string]$text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -1152,7 +1161,7 @@ function Initialize-Readers {
 }
 
 function Open-ReadStream([string]$path) {
-    return (New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 65536))
+    return (New-Object IO.FileStream((Get-IoPath $path), [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'), 65536))
 }
 
 function Test-FileBusy($err) {
@@ -1978,7 +1987,7 @@ function Read-RtfText([string]$path, [long]$size, [int]$max) {
         try {
             Add-Type -AssemblyName System.Windows.Forms
             $rtb = New-Object System.Windows.Forms.RichTextBox
-            $rtb.LoadFile($path, [System.Windows.Forms.RichTextBoxStreamType]::RichText)
+            $rtb.LoadFile((Get-IoPath $path), [System.Windows.Forms.RichTextBoxStreamType]::RichText)
             $t = $rtb.Text
             if ($t -and $t.Trim()) { return (Format-Extract $t $max) }
         } catch { Write-Log ('RichTextBox не прочитал RTF, читаю запасным способом: ' + (Get-ErrText $_)) }
@@ -2347,7 +2356,7 @@ function Read-LegacyOffice([string]$path, [string]$ext, [long]$size) {
     $max = Get-OptInt 'ЗнаковТекста'
     $tmp = [IO.Path]::Combine((Get-TempDir), ([Guid]::NewGuid().ToString('N') + $ext))
     try {
-        [IO.File]::Copy($path, $tmp, $true)
+        [IO.File]::Copy((Get-IoPath $path), $tmp, $true)
         try { [IO.File]::SetAttributes($tmp, [IO.FileAttributes]::Normal) } catch { }
         $jobArgs = @($tmp, $max)
         if ($app -eq 'excel') { $jobArgs = @($tmp, (Get-OptInt 'СтрокExcel'), $max) }
@@ -2647,7 +2656,7 @@ function Read-ScanContent([string]$path, [string]$ext, [long]$size) {
         $limit = [long](Get-OptInt 'МаксРазмерИзображения_МБ') * 1048576
         if ($size -gt $limit) { $res.State = 'meta'; $res.Note = 'изображение больше порога из настроек'; return $res }
         try {
-            $bytes = [IO.File]::ReadAllBytes($path)
+            $bytes = [IO.File]::ReadAllBytes((Get-IoPath $path))
             $png = (ConvertTo-ScaledImage $bytes $ocrEdge 'png').Bytes
         } catch {
             $res.Note = 'изображение не удалось прочитать: ' + (Get-ErrText $_)
@@ -2668,7 +2677,7 @@ function Read-ScanContent([string]$path, [string]$ext, [long]$size) {
     $pdfMode = (Get-Opt 'РежимPDF').ToLowerInvariant()
     if ($isPdf -and $pdfMode -eq 'целиком') {
         $limit = [long](Get-OptInt 'МаксРазмерPDF_МБ') * 1048576
-        if ($size -le $limit) { $res.PdfBytes = [IO.File]::ReadAllBytes($path) }
+        if ($size -le $limit) { $res.PdfBytes = [IO.File]::ReadAllBytes((Get-IoPath $path)) }
         else { $res.Note = (($res.Note + ' PDF больше порога, отправляется только имя').Trim()) }
     } else {
         try { $res.Image = (ConvertTo-ScaledImage $png $sendEdge 'jpeg').Bytes }
@@ -4592,7 +4601,10 @@ function Start-SecondRequest([string]$provider, [string]$system, $content, [stri
             output_config = [ordered]@{ effort = 'medium'; format = [ordered]@{ type = 'json_schema'; schema = (Get-SecondSchema $choices $true) } }
         }
     }
-    return (Start-ApiRequest (ConvertTo-JsonText $body))
+    $json = ConvertTo-JsonText $body
+    $net = Start-ApiRequest $json
+    $net.Json = $json
+    return $net
 }
 
 function Complete-SecondRequest([string]$provider, $net, $choices) {
@@ -4604,6 +4616,22 @@ function Complete-SecondRequest([string]$provider, $net, $choices) {
     $r = Complete-ApiRequest $net
     $script:Usage.Requests++
     if ($provider -eq 'gemini') { $script:Usage.Backup++ }
+    # Перегрузка или лимит запросов: до двух повторов с паузой
+    $try = 0
+    while ($r.Status -ne 200 -and $try -lt 2 -and ($r.Network -or $r.Status -eq 429 -or $r.Status -ge 500) -and $r.Body -notmatch '(?i)per day|free_tier') {
+        $try++
+        $wait = 8 * $try
+        if ($r.RetryAfter -gt 0) { $wait = [Math]::Min(60, $r.RetryAfter) }
+        Start-Sleep -Seconds $wait
+        try {
+            $script:Api.Provider = $provider
+            $n2 = Start-ApiRequest $net.Json
+            try { [void]$n2.Task.Wait(1000 * (Get-OptInt 'ТаймаутЗапроса_сек')) } catch { }
+            $r = Complete-ApiRequest $n2
+            $script:Usage.Requests++
+            if ($provider -eq 'gemini') { $script:Usage.Backup++ }
+        } catch { break }
+    }
     if ($r.Status -ne 200) {
         $why = $r.Message; if (-not $r.Network) { $why = Get-ApiErrorText $r.Status $r.Body }
         $script:SecondErr[$provider] = [int]$script:SecondErr[$provider] + 1
@@ -4728,7 +4756,8 @@ reason - одним-двумя предложениями, почему выбр
     foreach ($k in @('ЗнаковТекста', 'СтрокExcel', 'ДлиннаяСторонаКартинки')) { $saved[$k] = $script:Cfg.General[$k] }
     $script:SecondErr = @{ claude = 0; gemini = 0 }; $script:SecondLast = ''
     $moved = 0; $created = 0; $kept = 0; $n = 0
-    $batch = [Math]::Min(8, [Math]::Max(2, 2 * (Get-OptInt 'ОдновременныхЗапросов')))
+    # Запросы идут пачками: в повторной проверке пачка вчетверо больше обычной, чтобы она шла быстрее
+    $batch = [Math]::Min(16, [Math]::Max(4, 4 * (Get-OptInt 'ОдновременныхЗапросов')))
     $lastSave = Get-Date
     try {
         $script:Cfg.General['ЗнаковТекста'] = [string]([Math]::Max(12000, 4 * (Get-OptInt 'ЗнаковТекста')))
@@ -5951,7 +5980,7 @@ function Invoke-Apply($rows) {
                 continue
             }
 
-            $fi = New-Object IO.FileInfo($op.Src)
+            $fi = New-Object IO.FileInfo((Get-IoPath $op.Src))
             if (-not $fi.Exists) { throw 'файл не найден' }
             if ($fi.Length -ne [long]$r.size -or (ConvertTo-TicksText $fi.LastWriteTimeUtc) -ne [string]$r.mtime) { throw 'файл изменён после составления плана, составьте план заново' }
             $dst = $op.Dst
@@ -5960,10 +5989,10 @@ function Invoke-Apply($rows) {
             if ($r.kind -eq 'page' -and $dst -ne $op.Dst) { throw 'в папке назначения уже есть страница с таким именем' }
             Write-Journal $op.Id $id $op.Type $op.Src $dst ([string]$r.hash) 'Начато' '' ''
             $started = $true
-            [IO.File]::Move($op.Src, $dst)
+            [IO.File]::Move((Get-IoPath $op.Src), $dst)
             $why = Test-MovedFile $dst ([long]$r.size) ([string]$r.mtime) ([string]$r.hash)
             if ($why) {
-                try { [IO.File]::Move($dst, $op.Src) } catch { }
+                try { [IO.File]::Move($dst, (Get-IoPath $op.Src)) } catch { }
                 throw "$why, файл возвращён на место"
             }
             $op.Dst = $dst
@@ -5986,7 +6015,7 @@ function Invoke-Apply($rows) {
                         }
                     } catch {
                         Write-Journal $op2 $id $script:OpMoveDir $fSrc $fDst '' 'Ошибка' (Get-ErrText $_) ''
-                        try { [IO.File]::Move($dst, $op.Src) } catch { }
+                        try { [IO.File]::Move($dst, (Get-IoPath $op.Src)) } catch { }
                         throw ('папку страницы перенести не удалось (' + (Get-ErrText $_) + '), страница возвращена на место')
                     }
                 }
@@ -6129,15 +6158,15 @@ function Invoke-Rollback {
                 if (-not [IO.File]::Exists($cur)) { throw 'файл не найден' }
                 $target = $l.Src
                 $parent = [IO.Path]::GetDirectoryName($target)
-                if (-not [IO.Directory]::Exists($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
+                if (-not [IO.Directory]::Exists((Get-IoPath $parent))) { [void][IO.Directory]::CreateDirectory((Get-IoPath $parent)) }
                 $note = ''
-                if (-not [string]::Equals($cur, $target, [StringComparison]::OrdinalIgnoreCase) -and ([IO.File]::Exists($target) -or [IO.Directory]::Exists($target))) {
+                if (-not [string]::Equals($cur, $target, [StringComparison]::OrdinalIgnoreCase) -and ([IO.File]::Exists((Get-IoPath $target)) -or [IO.Directory]::Exists((Get-IoPath $target)))) {
                     $target = Get-FreeTarget $target
                     $note = ' (прежнее имя занято, добавлен номер)'
                 }
                 $before = (New-Object IO.FileInfo($cur)).LastWriteTimeUtc
-                [IO.File]::Move($cur, $target)
-                if ((New-Object IO.FileInfo($target)).LastWriteTimeUtc -ne $before) { try { [IO.File]::SetLastWriteTimeUtc($target, $before) } catch { } }
+                [IO.File]::Move($cur, (Get-IoPath $target))
+                if ((New-Object IO.FileInfo((Get-IoPath $target))).LastWriteTimeUtc -ne $before) { try { [IO.File]::SetLastWriteTimeUtc((Get-IoPath $target), $before) } catch { } }
                 if ($rec) {
                     $rec.rel = Get-RelPath $target $script:Root; $rec.name = Get-RelName $rec.rel
                     $rec.placed = $false; $rec.placedBy = ''; $rec.home = ''; $rec.nameBase = ''

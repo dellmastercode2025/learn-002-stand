@@ -56,7 +56,10 @@ function Start-SecondRequest([string]$provider, [string]$system, $content, [stri
             output_config = [ordered]@{ effort = 'medium'; format = [ordered]@{ type = 'json_schema'; schema = (Get-SecondSchema $choices $true) } }
         }
     }
-    return (Start-ApiRequest (ConvertTo-JsonText $body))
+    $json = ConvertTo-JsonText $body
+    $net = Start-ApiRequest $json
+    $net.Json = $json
+    return $net
 }
 
 function Complete-SecondRequest([string]$provider, $net, $choices) {
@@ -68,6 +71,22 @@ function Complete-SecondRequest([string]$provider, $net, $choices) {
     $r = Complete-ApiRequest $net
     $script:Usage.Requests++
     if ($provider -eq 'gemini') { $script:Usage.Backup++ }
+    # Перегрузка или лимит запросов: до двух повторов с паузой
+    $try = 0
+    while ($r.Status -ne 200 -and $try -lt 2 -and ($r.Network -or $r.Status -eq 429 -or $r.Status -ge 500) -and $r.Body -notmatch '(?i)per day|free_tier') {
+        $try++
+        $wait = 8 * $try
+        if ($r.RetryAfter -gt 0) { $wait = [Math]::Min(60, $r.RetryAfter) }
+        Start-Sleep -Seconds $wait
+        try {
+            $script:Api.Provider = $provider
+            $n2 = Start-ApiRequest $net.Json
+            try { [void]$n2.Task.Wait(1000 * (Get-OptInt 'ТаймаутЗапроса_сек')) } catch { }
+            $r = Complete-ApiRequest $n2
+            $script:Usage.Requests++
+            if ($provider -eq 'gemini') { $script:Usage.Backup++ }
+        } catch { break }
+    }
     if ($r.Status -ne 200) {
         $why = $r.Message; if (-not $r.Network) { $why = Get-ApiErrorText $r.Status $r.Body }
         $script:SecondErr[$provider] = [int]$script:SecondErr[$provider] + 1
@@ -192,7 +211,8 @@ reason - одним-двумя предложениями, почему выбр
     foreach ($k in @('ЗнаковТекста', 'СтрокExcel', 'ДлиннаяСторонаКартинки')) { $saved[$k] = $script:Cfg.General[$k] }
     $script:SecondErr = @{ claude = 0; gemini = 0 }; $script:SecondLast = ''
     $moved = 0; $created = 0; $kept = 0; $n = 0
-    $batch = [Math]::Min(8, [Math]::Max(2, 2 * (Get-OptInt 'ОдновременныхЗапросов')))
+    # Запросы идут пачками: в повторной проверке пачка вчетверо больше обычной, чтобы она шла быстрее
+    $batch = [Math]::Min(16, [Math]::Max(4, 4 * (Get-OptInt 'ОдновременныхЗапросов')))
     $lastSave = Get-Date
     try {
         $script:Cfg.General['ЗнаковТекста'] = [string]([Math]::Max(12000, 4 * (Get-OptInt 'ЗнаковТекста')))

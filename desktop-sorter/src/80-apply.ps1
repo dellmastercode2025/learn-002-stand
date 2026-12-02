@@ -182,7 +182,7 @@ function Invoke-Apply($rows) {
                 continue
             }
 
-            $fi = New-Object IO.FileInfo($op.Src)
+            $fi = New-Object IO.FileInfo((Get-IoPath $op.Src))
             if (-not $fi.Exists) { throw 'файл не найден' }
             if ($fi.Length -ne [long]$r.size -or (ConvertTo-TicksText $fi.LastWriteTimeUtc) -ne [string]$r.mtime) { throw 'файл изменён после составления плана, составьте план заново' }
             $dst = $op.Dst
@@ -191,10 +191,10 @@ function Invoke-Apply($rows) {
             if ($r.kind -eq 'page' -and $dst -ne $op.Dst) { throw 'в папке назначения уже есть страница с таким именем' }
             Write-Journal $op.Id $id $op.Type $op.Src $dst ([string]$r.hash) 'Начато' '' ''
             $started = $true
-            [IO.File]::Move($op.Src, $dst)
+            [IO.File]::Move((Get-IoPath $op.Src), $dst)
             $why = Test-MovedFile $dst ([long]$r.size) ([string]$r.mtime) ([string]$r.hash)
             if ($why) {
-                try { [IO.File]::Move($dst, $op.Src) } catch { }
+                try { [IO.File]::Move($dst, (Get-IoPath $op.Src)) } catch { }
                 throw "$why, файл возвращён на место"
             }
             $op.Dst = $dst
@@ -217,7 +217,7 @@ function Invoke-Apply($rows) {
                         }
                     } catch {
                         Write-Journal $op2 $id $script:OpMoveDir $fSrc $fDst '' 'Ошибка' (Get-ErrText $_) ''
-                        try { [IO.File]::Move($dst, $op.Src) } catch { }
+                        try { [IO.File]::Move($dst, (Get-IoPath $op.Src)) } catch { }
                         throw ('папку страницы перенести не удалось (' + (Get-ErrText $_) + '), страница возвращена на место')
                     }
                 }
@@ -360,15 +360,15 @@ function Invoke-Rollback {
                 if (-not [IO.File]::Exists($cur)) { throw 'файл не найден' }
                 $target = $l.Src
                 $parent = [IO.Path]::GetDirectoryName($target)
-                if (-not [IO.Directory]::Exists($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
+                if (-not [IO.Directory]::Exists((Get-IoPath $parent))) { [void][IO.Directory]::CreateDirectory((Get-IoPath $parent)) }
                 $note = ''
-                if (-not [string]::Equals($cur, $target, [StringComparison]::OrdinalIgnoreCase) -and ([IO.File]::Exists($target) -or [IO.Directory]::Exists($target))) {
+                if (-not [string]::Equals($cur, $target, [StringComparison]::OrdinalIgnoreCase) -and ([IO.File]::Exists((Get-IoPath $target)) -or [IO.Directory]::Exists((Get-IoPath $target)))) {
                     $target = Get-FreeTarget $target
                     $note = ' (прежнее имя занято, добавлен номер)'
                 }
                 $before = (New-Object IO.FileInfo($cur)).LastWriteTimeUtc
-                [IO.File]::Move($cur, $target)
-                if ((New-Object IO.FileInfo($target)).LastWriteTimeUtc -ne $before) { try { [IO.File]::SetLastWriteTimeUtc($target, $before) } catch { } }
+                [IO.File]::Move($cur, (Get-IoPath $target))
+                if ((New-Object IO.FileInfo((Get-IoPath $target))).LastWriteTimeUtc -ne $before) { try { [IO.File]::SetLastWriteTimeUtc((Get-IoPath $target), $before) } catch { } }
                 if ($rec) {
                     $rec.rel = Get-RelPath $target $script:Root; $rec.name = Get-RelName $rec.rel
                     $rec.placed = $false; $rec.placedBy = ''; $rec.home = ''; $rec.nameBase = ''

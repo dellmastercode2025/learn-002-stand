@@ -330,7 +330,7 @@ function Read-LegacyOffice([string]$path, [string]$ext, [long]$size) {
     $max = Get-OptInt 'ЗнаковТекста'
     $tmp = [IO.Path]::Combine((Get-TempDir), ([Guid]::NewGuid().ToString('N') + $ext))
     try {
-        [IO.File]::Copy($path, $tmp, $true)
+        [IO.File]::Copy((Get-IoPath $path), $tmp, $true)
         try { [IO.File]::SetAttributes($tmp, [IO.FileAttributes]::Normal) } catch { }
         $jobArgs = @($tmp, $max)
         if ($app -eq 'excel') { $jobArgs = @($tmp, (Get-OptInt 'СтрокExcel'), $max) }
