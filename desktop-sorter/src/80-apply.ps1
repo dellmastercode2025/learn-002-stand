@@ -28,11 +28,13 @@ function Get-FreeTarget([string]$dstFull) {
 
 function Test-MovedFile([string]$path, [long]$size, [string]$mtime, [string]$hash) {
     # Сверка после перемещения: размер, дата изменения и контрольная сумма. Возвращает '' или причину.
-    $fi = New-Object IO.FileInfo($path)
+    # Длинный путь (от 248 знаков) открывается через специальную запись, иначе файл выглядит отсутствующим
+    $io = Get-IoPath $path
+    $fi = New-Object IO.FileInfo($io)
     if (-not $fi.Exists) { return 'файл не найден на новом месте' }
     if ($fi.Length -ne $size) { return 'размер файла изменился' }
     if ($mtime -and (ConvertTo-TicksText $fi.LastWriteTimeUtc) -ne $mtime) {
-        try { [IO.File]::SetLastWriteTimeUtc($path, (ConvertFrom-TicksText $mtime)) } catch { }
+        try { [IO.File]::SetLastWriteTimeUtc($io, (ConvertFrom-TicksText $mtime)) } catch { }
         $fi.Refresh()
         if ((ConvertTo-TicksText $fi.LastWriteTimeUtc) -ne $mtime) { return 'дата изменения файла не сохранилась' }
     }
@@ -90,7 +92,8 @@ function Remove-EmptyDirs {
     foreach ($rel in @($all | Sort-Object { ($_ -split '\\').Count } -Descending)) {
         # Опустевшие папки тем внутри «На разбор» (На разбор\год\тема) тоже убираются: темы могли объединиться
         $reviewTopic = ((Test-RelUnder $rel $script:Cfg.ReviewFolder) -and (@($rel -split '\\').Count -ge (@($script:Cfg.ReviewFolder -split '\\').Count + 2)))
-        if ((Test-InStructure $rel) -and -not $reviewTopic) { continue }
+        # При раскладке по карте прежняя структура больше не нужна: её опустевшие папки тоже убираются
+        if ((Test-InStructure $rel) -and -not $reviewTopic -and -not $script:Map.Active) { continue }
         $full = Join-Rel $script:Root $rel
         try {
             if (-not [IO.Directory]::Exists($full)) { continue }

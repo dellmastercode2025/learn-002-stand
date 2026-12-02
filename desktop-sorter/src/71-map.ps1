@@ -84,7 +84,6 @@ function Set-MapRow($row) {
     # Заполняет строку плана по карте. Возвращает $true, если строка решена картой.
     $rec = $row.Rec
     if ($rec.placed -and $rec.placedBy -eq 'пользователь') { return $false }     # файл переложил сам пользователь
-    if ($rec.placed -and [bool]$rec.keepName) { return $false }                  # страница комплекта, который уже перенесён целиком
     $e = Get-MapEntry $rec
     if (-not $e) {
         if ($rec.placed) { return $false }

@@ -3917,6 +3917,26 @@ function Resolve-InsKind([string]$name) {
     return $n
 }
 
+function Test-DspRecord($rec) {
+    # Истина, если файл уже известен программе как документ ДСП. Нужно для файлов внутри папок, которые
+    # переносятся или переименовываются целиком: у них обычный статус заменяется статусом «в составе папки».
+    if ($rec.status -eq 'dsp') { return $true }
+    if ([string]$rec.reason -like 'документ ДСП*') { return $true }
+    if ($rec.an -and (Get-Str $rec.an 'method') -eq 'не анализировался' -and (Get-Str $rec.an 'note') -like 'пометка ДСП*') { return $true }
+    if (Find-DspMark $rec.name) { return $true }
+    return $false
+}
+
+function Get-DspInFolder([string]$folder) {
+    # Сколько известных документов ДСП лежит в папке и её подпапках
+    $n = 0
+    foreach ($rec in $script:Db.Records.Values) {
+        if ($rec.missing -or -not $rec.rel) { continue }
+        if ((Test-RelUnder (Get-RelParent $rec.rel) $folder) -and (Test-DspRecord $rec)) { $n++ }
+    }
+    return $n
+}
+
 function Get-AnalysisQueue {
     # Файлы, которым нужен анализ. Уже разобранные файлы повторно не обрабатываются.
     $fp = $script:Api.Fingerprint
@@ -3926,8 +3946,9 @@ function Get-AnalysisQueue {
     foreach ($id in @($script:Db.Records.Keys | Sort-Object { $script:Db.Records[$_].rel })) {
         $rec = $script:Db.Records[$id]
         if ($rec.missing) { continue }
-        if ($rec.unit -and -not $rec.unitMain) { $rec.status = 'unit'; continue }
-        if ($rec.unit -and $script:MailUnits.ContainsKey($rec.unit.ToLowerInvariant())) { $rec.status = 'unit'; continue }
+        # Файл в составе папки-комплекта не анализируется; пометка ДСП при этом сохраняется
+        if ($rec.unit -and -not $rec.unitMain) { if (Test-DspRecord $rec) { $rec.status = 'dsp' } else { $rec.status = 'unit' }; continue }
+        if ($rec.unit -and $script:MailUnits.ContainsKey($rec.unit.ToLowerInvariant())) { if (Test-DspRecord $rec) { $rec.status = 'dsp' } else { $rec.status = 'unit' }; continue }
         if ($rec.attachedTo) { $rec.status = 'attached'; continue }
         if ($rec.hashError) { $rec.status = 'locked'; $rec.reason = $rec.hashError; continue }
         if ($rec.status -eq 'locked') { $rec.status = 'new'; $rec.reason = '' }
@@ -4895,6 +4916,8 @@ function Invoke-MailFolderNaming {
         if ($u.Kind -ne 'mail') { continue }
         $folderName = Get-RelName $u.Folder
         if ($folderName -match '\d{2}-\d{2}-\d{4}$') { continue }      # папка уже названа программой
+        # В папке есть известные документы ДСП: её имена и темы писем в модель не уходят, папка не переименовывается
+        if ((Get-DspInFolder $u.Folder) -gt 0) { Write-Log "  папка с почтой «$($u.Folder)»: в ней есть документы ДСП, название не запрашивалось"; continue }
         $names = @($script:Scan.Files | Where-Object { $_.Unit -eq $u.Folder } | ForEach-Object { $_.Rel.Substring($u.Folder.Length + 1) } | Sort-Object)
         $fp = (Get-TextSha256 ($names -join "`n")).Substring(0, 16)
         $key = $u.Folder.ToLowerInvariant()
@@ -5595,22 +5618,25 @@ function Join-ImageSets($rows) {
     # (иначе теряется порядок страниц). Папка с понятным названием переносится как подпапка.
     foreach ($row in $rows) { if (-not $row.Rec.placed) { $row.Rec.keepName = $false } }
     if (-not (Get-OptBool 'КартинкиИзОднойПапкиВместе')) { return }
-    $byDir = @{}
+    $byDir = @{}; $dirName = @{}
     foreach ($row in $rows) {
         if ($row.Kind -ne 'file') { continue }
         $rec = $row.Rec
         if ($rec.unit -or $rec.attachedTo) { continue }
+        # При раскладке по карте комплект определяется по папке, где файлы лежали изначально:
+        # прежний разбор мог уже перенести страницы, а карта составлена по исходным местам
         $d = Get-RelParent $rec.rel
+        if ($script:Map.Active -and $rec.origRel) { $d = Get-RelParent ([string]$rec.origRel) }
         if (-not $d) { continue }                       # сам рабочий стол - не пачка
         $k = $d.ToLowerInvariant()
-        if (-not $byDir.ContainsKey($k)) { $byDir[$k] = New-Object System.Collections.ArrayList }
+        if (-not $byDir.ContainsKey($k)) { $byDir[$k] = New-Object System.Collections.ArrayList; $dirName[$k] = $d }
         [void]$byDir[$k].Add($row)
     }
     foreach ($k in @($byDir.Keys)) {
         $list = $byDir[$k]
         $imgs = @($list | Where-Object { $script:ExtImage -contains $_.Rec.ext })
         if ($imgs.Count -lt 3 -or ($imgs.Count * 5) -lt ($list.Count * 4)) { continue }      # картинок меньше трёх или меньше 80 % файлов
-        $srcDir0 = Get-RelParent $imgs[0].Rec.rel
+        $srcDir0 = $dirName[$k]
         if (-not (Test-ImageKit $imgs (Get-RelName $srcDir0))) { continue }
         $mov = @($imgs | Where-Object { $_.Movable -and $_.DstDir -and $_.Template })
         $heldImgs = @($imgs | Where-Object { $_.ContainsKey('MapHold') -and $_.MapHold })
@@ -5633,7 +5659,7 @@ function Join-ImageSets($rows) {
             foreach ($r in $list) {
                 $held = ($r.ContainsKey('MapHold') -and $r.MapHold)
                 if (-not $r.Movable -and -not $held) { continue }
-                $r.Movable = $false; $r.MapHold = $false; $r.Pending = $false; $r.DstDir = $srcDir0
+                $r.Movable = $false; $r.MapHold = $false; $r.Pending = $false; $r.DstDir = Get-RelParent $r.Rec.rel
                 $r.Note = "Проверить: комплект сканов «$kitName». Страницы по карте относятся к разным делам, принадлежность комплекта неясна. Оставлен на месте целиком до решения."
             }
             continue
@@ -5642,7 +5668,7 @@ function Join-ImageSets($rows) {
         $unsure = ($script:Map.Active -and ($cnt[$best] * 5) -lt ($pages * 4))      # большинство меньше 80 %: нужно подтверждение
         $anyPend = (@($list | Where-Object { $_.ContainsKey('Pending') -and $_.Pending }).Count -gt 0)
         $src = $sample[$best]
-        $srcDir = Get-RelParent $src.Rec.rel
+        $srcDir = $srcDir0
         $folderName = ConvertTo-SafeName (Get-RelName $srcDir)
         $dst = $src.DstDir
         if ($folderName -and $folderName -notmatch '^(новая папка|new folder)[\s\d()]*$' -and $folderName -notmatch '^\d+$' -and
@@ -5774,11 +5800,26 @@ function Build-Plan([bool]$draft) {
     $taken0 = @{}
     foreach ($u in $script:Scan.Units) {
         if ($u.Kind -eq 'tool') {
-            if ($u.ContainsKey('Placed') -and $u.Placed) { continue }
+            # Папка инструмента, уже лежащая в папке инструментов, не трогается; при раскладке по карте место задаёт карта
+            if ($u.ContainsKey('Placed') -and $u.Placed -and -not $script:Map.Active) { continue }
+            if (-not $u.Main) { continue }
             $key = $u.Main.ToLowerInvariant()
             if (-not $byRel.ContainsKey($key)) { continue }
             $row = $byRel[$key]
+            $placedUnit = ($u.ContainsKey('Placed') -and $u.Placed)
+            if ($placedUnit -and -not (Get-MapUnitDir $u)) {
+                # в карте для этой папки места нет: она остаётся в папке инструментов целиком
+                $row.Movable = $false; $row.KeepDir = $true; $row.DstDir = Get-RelParent $row.Rec.rel
+                continue
+            }
             $row.Kind = 'unit'; $row.Unit = $u
+            $nd = Get-DspInFolder $u.Folder
+            if ($nd -gt 0) {
+                # «Ни один документ ДСП не трогать»: папка с такими документами остаётся на месте целиком
+                $row.Movable = $false; $row.KeepDir = $false; $row.DstDir = Get-RelParent $row.Rec.rel
+                $row.Note = "в папке есть документы ДСП ($nd): папка не переносится и не переименовывается"
+                continue
+            }
             if ($script:Map.Active) {
                 $ud = Get-MapUnitDir $u
                 if ($ud) {
@@ -5797,6 +5838,8 @@ function Build-Plan([bool]$draft) {
             $row = $byRel[$key]
             $row.Kind = 'unit'; $row.Unit = $u; $row.Mail = $true; $row.Movable = $false
             $row.DstDir = Get-RelParent $row.Rec.rel; $row.DstName = $row.Rec.name
+            $nd = Get-DspInFolder $u.Folder
+            if ($nd -gt 0) { $row.Note = "папка с почтой, не разбирается; в ней есть документы ДСП ($nd), поэтому папка не переименовывается"; continue }
             $folderName = Get-RelName $u.Folder
             $stamp = ([datetime]$u.Created).ToString('dd-MM-yyyy', $script:Inv)
             if ($folderName -match '\d{2}-\d{2}-\d{4}$') { $row.Note = 'папка с почтой, не разбирается'; continue }
@@ -5807,6 +5850,24 @@ function Build-Plan([bool]$draft) {
                 if ($mt -and (Get-Str $mt 'title')) { $base = Get-Str $mt 'title' }
             }
             $newDir = Join-RelParts (Get-RelParent $u.Folder) ($base + ' ' + $stamp)
+            # Новое название не должно сделать пути к письмам длиннее, чем открывает Windows (259 знаков):
+            # название сокращается, а если и этого мало - папка остаётся с прежним названием
+            $grow = $newDir.Length - $u.Folder.Length
+            if ($grow -gt 0) {
+                $longest = 0
+                foreach ($sf in $script:Scan.Files) { if ($sf.Unit -eq $u.Folder -and $sf.Rel.Length -gt $longest) { $longest = $sf.Rel.Length } }
+                $over = ($script:Root.Length + 1 + $longest + $grow) - 259
+                if ($over -gt 0) {
+                    $fit = $base.Length - $over
+                    if ($fit -ge 12) {
+                        $base = (Limit-Text $base $fit).Trim(' ', '.', ',', '-')
+                        $newDir = Join-RelParts (Get-RelParent $u.Folder) ($base + ' ' + $stamp)
+                    } else {
+                        $row.Note = 'папка с почтой, не разбирается; название не изменено: с новым названием пути к письмам стали бы длиннее 259 знаков'
+                        continue
+                    }
+                }
+            }
             if ($taken0.ContainsKey($newDir.ToLowerInvariant()) -or [IO.Directory]::Exists((Join-Rel $script:Root $newDir))) {
                 $row.Note = 'папка с почтой, не разбирается; папка с именем «' + (Get-RelName $newDir) + '» уже есть, название не изменено'; continue
             }
@@ -5860,7 +5921,10 @@ function Build-Plan([bool]$draft) {
             # Имя уже по шаблону: оставляем как есть, проверяя только совпадения в новой папке
             $ext = Get-ExtRaw $rec.name
             $stem = $rec.name.Substring(0, $rec.name.Length - $ext.Length)
-            $res = Resolve-TargetName $row.DstDir $stem '' $ext $rec.rel $taken
+            # Дата в конце имени отделяется от названия: если путь длинный, обрезается название, а дата остаётся
+            $ms = [regex]::Match($stem, '^(.*\S)\s+(\d{2}-\d{2}-\d{4})$')
+            if ($ms.Success) { $res = Resolve-TargetName $row.DstDir $ms.Groups[1].Value $ms.Groups[2].Value $ext $rec.rel $taken }
+            else { $res = Resolve-TargetName $row.DstDir $stem '' $ext $rec.rel $taken }
             if (-not $res.ContainsKey('Error')) { $res.Base = $pn.Base }
         }
         if ($res.ContainsKey('Error')) { $row.Action = 'нет'; $row.Movable = $false; $row.Note = ($res.Error + '. ' + $row.Note).Trim(); $row.DstDir = $srcDir; continue }
@@ -5999,7 +6063,6 @@ function Set-MapRow($row) {
     # Заполняет строку плана по карте. Возвращает $true, если строка решена картой.
     $rec = $row.Rec
     if ($rec.placed -and $rec.placedBy -eq 'пользователь') { return $false }     # файл переложил сам пользователь
-    if ($rec.placed -and [bool]$rec.keepName) { return $false }                  # страница комплекта, который уже перенесён целиком
     $e = Get-MapEntry $rec
     if (-not $e) {
         if ($rec.placed) { return $false }
@@ -6993,11 +7056,13 @@ function Get-FreeTarget([string]$dstFull) {
 
 function Test-MovedFile([string]$path, [long]$size, [string]$mtime, [string]$hash) {
     # Сверка после перемещения: размер, дата изменения и контрольная сумма. Возвращает '' или причину.
-    $fi = New-Object IO.FileInfo($path)
+    # Длинный путь (от 248 знаков) открывается через специальную запись, иначе файл выглядит отсутствующим
+    $io = Get-IoPath $path
+    $fi = New-Object IO.FileInfo($io)
     if (-not $fi.Exists) { return 'файл не найден на новом месте' }
     if ($fi.Length -ne $size) { return 'размер файла изменился' }
     if ($mtime -and (ConvertTo-TicksText $fi.LastWriteTimeUtc) -ne $mtime) {
-        try { [IO.File]::SetLastWriteTimeUtc($path, (ConvertFrom-TicksText $mtime)) } catch { }
+        try { [IO.File]::SetLastWriteTimeUtc($io, (ConvertFrom-TicksText $mtime)) } catch { }
         $fi.Refresh()
         if ((ConvertTo-TicksText $fi.LastWriteTimeUtc) -ne $mtime) { return 'дата изменения файла не сохранилась' }
     }
@@ -7055,7 +7120,8 @@ function Remove-EmptyDirs {
     foreach ($rel in @($all | Sort-Object { ($_ -split '\\').Count } -Descending)) {
         # Опустевшие папки тем внутри «На разбор» (На разбор\год\тема) тоже убираются: темы могли объединиться
         $reviewTopic = ((Test-RelUnder $rel $script:Cfg.ReviewFolder) -and (@($rel -split '\\').Count -ge (@($script:Cfg.ReviewFolder -split '\\').Count + 2)))
-        if ((Test-InStructure $rel) -and -not $reviewTopic) { continue }
+        # При раскладке по карте прежняя структура больше не нужна: её опустевшие папки тоже убираются
+        if ((Test-InStructure $rel) -and -not $reviewTopic -and -not $script:Map.Active) { continue }
         $full = Join-Rel $script:Root $rel
         try {
             if (-not [IO.Directory]::Exists($full)) { continue }

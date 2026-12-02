@@ -97,6 +97,26 @@ function Resolve-InsKind([string]$name) {
     return $n
 }
 
+function Test-DspRecord($rec) {
+    # Истина, если файл уже известен программе как документ ДСП. Нужно для файлов внутри папок, которые
+    # переносятся или переименовываются целиком: у них обычный статус заменяется статусом «в составе папки».
+    if ($rec.status -eq 'dsp') { return $true }
+    if ([string]$rec.reason -like 'документ ДСП*') { return $true }
+    if ($rec.an -and (Get-Str $rec.an 'method') -eq 'не анализировался' -and (Get-Str $rec.an 'note') -like 'пометка ДСП*') { return $true }
+    if (Find-DspMark $rec.name) { return $true }
+    return $false
+}
+
+function Get-DspInFolder([string]$folder) {
+    # Сколько известных документов ДСП лежит в папке и её подпапках
+    $n = 0
+    foreach ($rec in $script:Db.Records.Values) {
+        if ($rec.missing -or -not $rec.rel) { continue }
+        if ((Test-RelUnder (Get-RelParent $rec.rel) $folder) -and (Test-DspRecord $rec)) { $n++ }
+    }
+    return $n
+}
+
 function Get-AnalysisQueue {
     # Файлы, которым нужен анализ. Уже разобранные файлы повторно не обрабатываются.
     $fp = $script:Api.Fingerprint
@@ -106,8 +126,9 @@ function Get-AnalysisQueue {
     foreach ($id in @($script:Db.Records.Keys | Sort-Object { $script:Db.Records[$_].rel })) {
         $rec = $script:Db.Records[$id]
         if ($rec.missing) { continue }
-        if ($rec.unit -and -not $rec.unitMain) { $rec.status = 'unit'; continue }
-        if ($rec.unit -and $script:MailUnits.ContainsKey($rec.unit.ToLowerInvariant())) { $rec.status = 'unit'; continue }
+        # Файл в составе папки-комплекта не анализируется; пометка ДСП при этом сохраняется
+        if ($rec.unit -and -not $rec.unitMain) { if (Test-DspRecord $rec) { $rec.status = 'dsp' } else { $rec.status = 'unit' }; continue }
+        if ($rec.unit -and $script:MailUnits.ContainsKey($rec.unit.ToLowerInvariant())) { if (Test-DspRecord $rec) { $rec.status = 'dsp' } else { $rec.status = 'unit' }; continue }
         if ($rec.attachedTo) { $rec.status = 'attached'; continue }
         if ($rec.hashError) { $rec.status = 'locked'; $rec.reason = $rec.hashError; continue }
         if ($rec.status -eq 'locked') { $rec.status = 'new'; $rec.reason = '' }

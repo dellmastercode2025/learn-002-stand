@@ -146,6 +146,8 @@ function Invoke-MailFolderNaming {
         if ($u.Kind -ne 'mail') { continue }
         $folderName = Get-RelName $u.Folder
         if ($folderName -match '\d{2}-\d{2}-\d{4}$') { continue }      # папка уже названа программой
+        # В папке есть известные документы ДСП: её имена и темы писем в модель не уходят, папка не переименовывается
+        if ((Get-DspInFolder $u.Folder) -gt 0) { Write-Log "  папка с почтой «$($u.Folder)»: в ней есть документы ДСП, название не запрашивалось"; continue }
         $names = @($script:Scan.Files | Where-Object { $_.Unit -eq $u.Folder } | ForEach-Object { $_.Rel.Substring($u.Folder.Length + 1) } | Sort-Object)
         $fp = (Get-TextSha256 ($names -join "`n")).Substring(0, 16)
         $key = $u.Folder.ToLowerInvariant()
