@@ -333,14 +333,20 @@ function Build-Plan {
             $folderName = Get-RelName $u.Folder
             $stamp = ([datetime]$u.Created).ToString('dd-MM-yyyy', $script:Inv)
             if ($folderName -match '\d{2}-\d{2}-\d{4}$') { $row.Note = 'папка с почтой, не разбирается'; continue }
-            $newDir = Join-RelParts (Get-RelParent $u.Folder) ($folderName + ' ' + $stamp)
+            # Название по содержимому, если модель его предложила; иначе прежнее название
+            $base = $folderName
+            if ($script:Meta.ContainsKey('mailTitles') -and ($script:Meta.mailTitles -is [System.Collections.IDictionary])) {
+                $mt = $script:Meta.mailTitles[$u.Folder.ToLowerInvariant()]
+                if ($mt -and (Get-Str $mt 'title')) { $base = Get-Str $mt 'title' }
+            }
+            $newDir = Join-RelParts (Get-RelParent $u.Folder) ($base + ' ' + $stamp)
             if ($taken0.ContainsKey($newDir.ToLowerInvariant()) -or [IO.Directory]::Exists((Join-Rel $script:Root $newDir))) {
                 $row.Note = 'папка с почтой, не разбирается; папка с именем «' + (Get-RelName $newDir) + '» уже есть, название не изменено'; continue
             }
             $taken0[$newDir.ToLowerInvariant()] = $true
             $row.UnitDst = $newDir
             $row.Action = 'переименование папки'
-            $row.Note = "папка с почтой «$folderName» получает дату создания, её содержимое не трогается"
+            $row.Note = "папка с почтой «$folderName» получает название «$(Get-RelName $newDir)», её содержимое не трогается"
         } elseif ($u.Kind -eq 'page') {
             $key = $u.Main.ToLowerInvariant()
             if ($byRel.ContainsKey($key)) { $byRel[$key].Unit = $u; $byRel[$key].Kind = 'page' }

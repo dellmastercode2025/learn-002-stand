@@ -68,6 +68,7 @@ function Invoke-PlanStage {
     Save-Db
     if (-not $ok) { return $false }
     Invoke-TopicReview
+    Invoke-MailFolderNaming
     Save-Db
     Say 'Шаг 4. Составление плана…'
     $rows = Build-Plan
