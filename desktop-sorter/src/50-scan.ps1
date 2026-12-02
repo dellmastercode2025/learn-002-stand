@@ -24,6 +24,19 @@ function Test-ProgramDir([IO.DirectoryInfo]$di, [int]$depth) {
     return $false
 }
 
+function Test-ProjectDir([IO.DirectoryInfo]$di) {
+    # Папка с проектом (программа, сайт, учебный курс со своими исходниками): её файлы связаны между собой,
+    # раскладывать их по одному нельзя. Признак - служебные файлы проекта в самой папке.
+    try {
+        foreach ($f in $di.GetFiles()) {
+            $n = $f.Name.ToLowerInvariant()
+            if (@('package.json', 'package-lock.json', '.gitignore', 'readme.md', 'requirements.txt', 'pyproject.toml', 'makefile', 'cargo.toml', 'go.mod', 'composer.json') -contains $n) { return $true }
+            if (@('.sln', '.csproj', '.vbproj', '.pyproj') -contains $f.Extension.ToLowerInvariant()) { return $true }
+        }
+    } catch { }
+    return $false
+}
+
 function Test-ToolCandidate([string]$full) {
     # HTML-инструмент: есть встроенные скрипты и это не сохранённая веб-страница.
     # Возвращает сведения о файле или $null.
@@ -223,8 +236,11 @@ function Scan-Dir([string]$full, [string]$rel, [string]$unit) {
             $script:MailUnits[$drel.ToLowerInvariant()] = $true
             continue
         }
+        $proj = (Get-OptBool 'ПапкиПроектовНеРазбирать') -and (Test-ProjectDir $d)
         if (-not (Test-InStructure $drel)) {
             $main = Find-ToolFolderMain $d
+            # Проект с HTML-страницей - это инструмент: переносится целиком, как папка инструмента
+            if (-not $main -and $proj) { $main = Find-PlacedToolMain $d }
             if ($main) {
                 $mainRel = Join-RelParts $drel $main
                 [void]$script:Scan.Units.Add(@{ Kind = 'tool'; Rel = $drel; Main = $mainRel; Folder = $drel; Placed = $false })
@@ -235,6 +251,9 @@ function Scan-Dir([string]$full, [string]$rel, [string]$unit) {
                 }
                 continue
             }
+        }
+        if ($proj) {
+            [void]$script:Scan.Skipped.Add(@{ Rel = $drel; Reason = 'папка с проектом (внутри есть README.md, package.json или похожий служебный файл), не разбирается' }); continue
         }
         Scan-Dir $d.FullName $drel ''
     }

@@ -70,7 +70,9 @@ function Invoke-PlanStage {
     if (-not $ok) { return $false }
     Invoke-VndRules
     Invoke-SecondPass
+    Invoke-LocalTidy
     Invoke-TopicReview
+    Invoke-LocalTidy
     Invoke-MailFolderNaming
     Save-Db
     Say 'Шаг 4. Составление плана…'

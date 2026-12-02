@@ -219,6 +219,52 @@ function Resolve-TargetName([string]$dstDir, [string]$base, [string]$stamp, [str
     return @{ Error = 'не удалось подобрать свободное имя' }
 }
 
+function Join-ImageSets($rows) {
+    # Папка со сканами страниц или фотографиями: картинки из одной папки не разлучаются.
+    # Если большинство картинок папки идёт в одно место, туда же идут остальные файлы папки, а имена сохраняются
+    # (иначе теряется порядок страниц). Папка с понятным названием переносится как подпапка.
+    foreach ($row in $rows) { if (-not $row.Rec.placed) { $row.Rec.keepName = $false } }
+    if (-not (Get-OptBool 'КартинкиИзОднойПапкиВместе')) { return }
+    $byDir = @{}
+    foreach ($row in $rows) {
+        if ($row.Kind -ne 'file') { continue }
+        $rec = $row.Rec
+        if ($rec.unit -or $rec.attachedTo) { continue }
+        $d = Get-RelParent $rec.rel
+        if (-not $d) { continue }                       # сам рабочий стол - не пачка
+        $k = $d.ToLowerInvariant()
+        if (-not $byDir.ContainsKey($k)) { $byDir[$k] = New-Object System.Collections.ArrayList }
+        [void]$byDir[$k].Add($row)
+    }
+    foreach ($k in @($byDir.Keys)) {
+        $list = $byDir[$k]
+        $imgs = @($list | Where-Object { $script:ExtImage -contains $_.Rec.ext })
+        if ($imgs.Count -lt 3 -or ($imgs.Count * 5) -lt ($list.Count * 4)) { continue }      # картинок меньше трёх или меньше 80 % файлов
+        $mov = @($imgs | Where-Object { $_.Movable -and $_.DstDir -and $_.Template })
+        if ($mov.Count -lt 3) { continue }
+        $cnt = @{}; $sample = @{}
+        foreach ($r in $mov) {
+            $dk = $r.DstDir.ToLowerInvariant()
+            $cnt[$dk] = 1 + [int]$cnt[$dk]
+            if (-not $sample.ContainsKey($dk)) { $sample[$dk] = $r }
+        }
+        $best = ''
+        foreach ($dk in @($cnt.Keys | Sort-Object)) { if (-not $best -or $cnt[$dk] -gt $cnt[$best]) { $best = $dk } }
+        if (($cnt[$best] * 5) -lt ($mov.Count * 3)) { continue }       # явного большинства (60 %) нет: картинки разные, раскладываются по одной
+        $src = $sample[$best]
+        $srcDir = Get-RelParent $src.Rec.rel
+        $folderName = ConvertTo-SafeName (Get-RelName $srcDir)
+        $dst = $src.DstDir
+        if ($folderName -and $folderName -notmatch '^(новая папка|new folder)[\s\d()]*$' -and $folderName -notmatch '^\d+$' -and
+            -not [string]::Equals((Get-RelName $dst), $folderName, [StringComparison]::OrdinalIgnoreCase)) { $dst = Join-RelParts $dst $folderName }
+        foreach ($r in $list) {
+            if (-not $r.Movable) { continue }
+            $r.DstDir = $dst; $r.Template = $src.Template; $r.Rec.keepName = $true
+            $r.Note = (("файлы из папки «{0}» держатся вместе, имена сохранены. " -f (Get-RelName $srcDir)) + $r.Note).Trim()
+        }
+    }
+}
+
 function New-PlanRow($rec, [string]$kind) {
     return @{
         Rec = $rec; Kind = $kind; An = $rec.an; Movable = $false; Template = ''
@@ -319,6 +365,7 @@ function Build-Plan {
     }
 
     Find-ConclusionGroups $rows
+    Join-ImageSets $rows
 
     # --- Папки, которые переносятся целиком
     $taken0 = @{}
@@ -384,7 +431,7 @@ function Build-Plan {
             $row.Action = 'перенос папки целиком'
             continue
         }
-        $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit')
+        $noRename = ($row.Kind -eq 'page') -or (Test-NoRenameDir $row.DstDir) -or ($rec.status -eq 'unit') -or [bool]$rec.keepName
         $pn = Get-PlannedName $rec $row.An $noRename
         if ($noRename) {
             $res = Resolve-TargetName $row.DstDir (Get-NameNoExt $rec.name) '' (Get-ExtRaw $rec.name) $rec.rel $taken

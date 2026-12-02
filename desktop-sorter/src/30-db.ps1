@@ -72,6 +72,7 @@ function New-Record {
         status = 'new'      # new | placed | dsp | protected | corrupt | locked | unit | attached
         placed = $false; placedBy = ''; reason = ''
         nameBase = ''       # название без даты, которое присвоила программа
+        keepName = $false   # имя файла не меняется (страница скана из папки, которая держится вместе)
         home = ''           # папка, в которую файл был разложен
         unit = ''; unitMain = $false; attachedTo = ''
         dupOf = ''; missing = $false; changed = $false; hashError = ''
