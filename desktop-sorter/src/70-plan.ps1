@@ -43,6 +43,10 @@ function Expand-FolderTemplate($template, $rec, $an) {
         } elseif ($s -eq '{наименование ВНД}') {
             $v = Add-VndName (Get-Str $an 'vnd_name')
             if (-not $v) { return '' }
+        } elseif ($s -eq '{тема}') {
+            # Подпапка по теме; если темы нет, файл кладётся прямо в папку уровнем выше
+            $v = ConvertTo-SafeName (Get-Str $an 'review_topic')
+            if (-not $v) { continue }
         } elseif ($s.StartsWith('{')) { return '' }
         [void]$parts.Add($v)
     }
@@ -260,7 +264,10 @@ function Build-Plan {
         $note = Get-Str $an 'note'
         if ($note) { $row.Note = $note }
         if ($rec.unit -and $placedUnits.ContainsKey($rec.unit.ToLowerInvariant())) { $row.KeepDir = $true; continue }
-        if ($rec.placed -and $rec.placedBy -ne 'пользователь' -and (Get-OptBool 'НаРазборПоГодамИТемам') -and (Test-RelUnder (Get-RelParent $rec.rel) $script:Cfg.ReviewFolder)) {
+        # Файл, который программа раньше положила в «На разбор», а повторная проверка нашла ему папку, раскладывается заново
+        $reopen = ($rec.placed -and $rec.placedBy -ne 'пользователь' -and (Test-RelUnder (Get-RelParent $rec.rel) $script:Cfg.ReviewFolder) -and
+            (Get-Str $an 'folder') -and (Get-Str $an 'folder') -ne $script:Cfg.ReviewFolder -and [double](Get-Val $an 'confidence' 0) -ge $thr -and (Get-Str $an 'second'))
+        if ($rec.placed -and -not $reopen -and $rec.placedBy -ne 'пользователь' -and (Get-OptBool 'НаРазборПоГодамИТемам') -and (Test-RelUnder (Get-RelParent $rec.rel) $script:Cfg.ReviewFolder)) {
             # Файл в «На разбор»: если его тема изменилась (например, темы объединены), он переезжает в новую папку темы
             $want = Get-ReviewDir $rec $an
             if (-not [string]::Equals($want, (Get-RelParent $rec.rel), [StringComparison]::OrdinalIgnoreCase)) {
@@ -269,7 +276,7 @@ function Build-Plan {
                 continue
             }
         }
-        if ($rec.placed) {
+        if ($rec.placed -and -not $reopen) {
             # Файл уже лежит на своём месте (разложен раньше или положен вами): папка не меняется
             $row.Template = ''
             $row.Movable = $false

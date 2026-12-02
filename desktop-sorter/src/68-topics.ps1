@@ -37,7 +37,9 @@ function Invoke-TopicReview {
     # Темы и примеры файлов
     $topics = [ordered]@{}
     foreach ($rec in $script:Db.Records.Values) {
-        if (-not (Test-GoesToReview $rec)) { continue }
+        if ($rec.missing -or -not $rec.an) { continue }
+        $byTopic = ((Get-Str $rec.an 'folder') -like '*{тема}*' -and -not ($rec.placed -and $rec.placedBy -eq 'пользователь'))
+        if (-not $byTopic -and -not (Test-GoesToReview $rec)) { continue }
         $t = Get-Str $rec.an 'review_topic'
         if (-not $t) { continue }
         if (-not $topics.Contains($t)) { $topics[$t] = New-Object System.Collections.ArrayList }

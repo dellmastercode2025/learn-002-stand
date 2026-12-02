@@ -249,6 +249,7 @@ function Save-Plan($rows) {
     $folders = New-Object System.Collections.ArrayList
     [void]$folders.Add(@('Папки структуры. В столбце «Папка назначения» можно указывать только их. Вместо слов в фигурных скобках пишите своё значение, например: Договоры\2025', 'Что попадает'))
     foreach ($t in $script:Cfg.Folders) { [void]$folders.Add(@($t.Path, $t.Desc)) }
+    foreach ($t in (Get-ExtraFolders)) { [void]$folders.Add(@(($t.Path -replace '\\\{тема\}$', ''), $t.Desc)) }
     [void]$folders.Add(@($script:Cfg.ReviewFolder, 'Файлы, которые не удалось уверенно отнести ни к одной папке'))
     [void]$folders.Add(@($script:Cfg.ProtectedFolder, 'Файлы, защищённые паролем'))
     if ($script:Cfg.ArchiveFolder) { [void]$folders.Add(@($script:Cfg.ArchiveFolder, 'Архивы .zip, .rar, .7z')) }
