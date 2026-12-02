@@ -64,7 +64,8 @@ function Invoke-PlanStage {
     Invoke-Scan
     Sync-Scan
     Save-Db
-    $ok = Invoke-Analysis
+    # Берётся последнее значение: если внутри анализа что-то попало в вывод, ответ «остановлен» не должен потеряться
+    $ok = [bool](@(Invoke-Analysis)[-1])
     Save-Db
     if (-not $ok) { return $false }
     Invoke-TopicReview
