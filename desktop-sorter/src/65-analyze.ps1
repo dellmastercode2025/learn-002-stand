@@ -283,7 +283,7 @@ function Invoke-Analysis {
     $deferred = New-Object System.Collections.ArrayList     # копии таких файлов ждут ответа
     $idx = 0; $done = 0; $total = $work.Count
     $failStreak = 0; $fatal = ''; $fatalStatus = 0; $stopped = $false
-    $netStreak = 0; $everOk = $false; $lastNetErr = ''; $gemNet = 0      # попытки подряд без связи с сервисом
+    $netStreak = 0; $everOk = $false; $lastNetErr = ''; $gemNet = 0; $gemFail = 0      # попытки подряд без связи с сервисом
     $pauseUntil = Get-Date
     $started = Get-Date
     $lastSave = Get-Date
@@ -400,6 +400,20 @@ function Invoke-Analysis {
                     Write-Log "  $($rec.rel): $errText; повтор через $wait с"
                     continue
                 }
+                # Gemini не ответил после всех повторов (лимит запросов, перегрузка), а Claude работает:
+                # файл уходит в Claude; после трёх таких файлов туда идут и все остальные PDF
+                if ($script:Api.Provider -eq 'gemini' -and $script:Api.Key -and -not $script:Api.Down.ContainsKey('claude')) {
+                    $gemFail++
+                    if ($gemFail -ge 3 -and -not $script:Api.Down.ContainsKey('gemini')) {
+                        $script:Api.Down['gemini'] = $errText
+                        Clear-Status
+                        Warn "Gemini не отвечает: $errText."
+                        Say 'Дальше эти файлы разбирает Claude.' 'Yellow'
+                    }
+                    $p.Attempt = 0; $p.Revalidate = $false; $p.ForceClaude = $true
+                    [void]$retry.Add(@{ Item = $p; NotBefore = (Get-Date) })
+                    continue
+                }
                 # Попытки исчерпаны: папка по ключевым словам, файл помечается
                 $script:Usage.Failed++
                 $failStreak++
@@ -497,6 +511,7 @@ function Invoke-Analysis {
                     continue
                 }
                 $prov = Get-ItemProvider $item.Rec
+                if ($prov -eq 'gemini' -and $item.ContainsKey('ForceClaude') -and $item.ForceClaude) { $prov = 'claude' }
                 if (-not $prov) { [void]$retry.Add(@{ Item = $item; NotBefore = (Get-Date) }); if (-not $fatal) { $fatal = 'ни один сервис не принимает запросы'; $fatalStatus = 402 }; break }
                 $script:Api.Provider = $prov
                 try {
